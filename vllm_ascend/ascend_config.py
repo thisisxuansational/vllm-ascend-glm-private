@@ -184,6 +184,7 @@ class AscendFusionConfig:
     fusion_ops_catlass_qsfa: bool = False
     fusion_ops_tilelang_qsfa: bool = False
     fusion_ops_tilelang_qli: bool = False
+    fusion_ops_flashinfer_lightning_indexer_prolog_dcp: bool = False
 
 
 @config(config=ConfigDict(frozen=True))

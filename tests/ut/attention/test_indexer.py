@@ -125,6 +125,127 @@ def _make_common_metadata() -> SimpleNamespace:
     return metadata
 
 
+def _make_li_prolog_backend(monkeypatch) -> AscendSFAIndexerBackend:
+    config = SimpleNamespace(
+        ascend_fusion_config=AscendFusionConfig(fusion_ops_flashinfer_lightning_indexer_prolog_dcp=True)
+    )
+    monkeypatch.setattr(indexer_module, "get_ascend_config", lambda: config)
+    monkeypatch.setattr(
+        AscendSFAIndexerBackend,
+        "_li_prolog_eager",
+        staticmethod(lambda: True),
+    )
+    backend = AscendSFAIndexerBackend.__new__(AscendSFAIndexerBackend)
+    backend._sharded_dcp = False
+    backend.enable_sparse_li_c8 = True
+    backend.enable_sparse_li_c4 = False
+    backend.c8_k_cache_dtype = torch.float8_e4m3fn
+    backend.c8_k_scale_cache_dtype = torch.float32
+    backend.head_dim = 128
+    backend.n_head = 32
+    backend.q_lora_rank = 2048
+    backend.qk_rope_head_dim = 64
+    backend.is_rope_neox_style = False
+    backend.indexer_rope_interleave = True
+    backend.q_hadamard = torch.empty(128, 128, dtype=torch.bfloat16)
+    backend._li_prolog_k_norm_weight = torch.ones(128, dtype=torch.float32)
+    backend._li_prolog_k_norm_bias = torch.zeros(128, dtype=torch.float32)
+    backend.k_norm = SimpleNamespace(
+        weight=torch.ones(128, dtype=torch.float32),
+        bias=torch.zeros(128, dtype=torch.float32),
+        eps=1e-6,
+    )
+    backend.wk_weights_proj = SimpleNamespace(
+        weight=torch.empty(160, 6144, dtype=torch.bfloat16)
+    )
+    backend.wq_b = SimpleNamespace(
+        weight=torch.empty(4096, 2048, dtype=torch.float8_e4m3fn),
+        weight_scale=torch.empty(4096, 64, dtype=torch.float32),
+    )
+    return backend
+
+
+def _make_li_prolog_inputs():
+    hidden = torch.empty(4, 6144, dtype=torch.bfloat16)
+    q_c = torch.empty(4, 2048, dtype=torch.bfloat16)
+    cos = torch.empty(4, 1, 1, 64, dtype=torch.bfloat16)
+    sin = torch.empty(4, 1, 1, 64, dtype=torch.bfloat16)
+    metadata = SimpleNamespace(num_actual_tokens=4)
+    return hidden, q_c, cos, sin, metadata
+
+
+def test_flashinfer_li_prolog_eligibility_accepts_contract_and_rejects_unsafe_inputs(monkeypatch):
+    backend = _make_li_prolog_backend(monkeypatch)
+    hidden, q_c, cos, sin, metadata = _make_li_prolog_inputs()
+
+    assert backend._can_use_flashinfer_li_prolog(hidden, q_c, hidden, cos, sin, metadata, True)
+    assert not backend._can_use_flashinfer_li_prolog(hidden, q_c, hidden, cos, sin, metadata, False)
+    assert not backend._can_use_flashinfer_li_prolog(hidden, q_c, hidden.clone(), cos, sin, metadata, True)
+    assert not backend._can_use_flashinfer_li_prolog(
+        hidden, q_c, hidden, cos, sin, SimpleNamespace(num_actual_tokens=0), True
+    )
+    assert not backend._can_use_flashinfer_li_prolog(
+        hidden, q_c, hidden, cos, sin, SimpleNamespace(num_actual_tokens=4, topk_selector=Mock()), True
+    )
+
+    q_c_fp8 = (
+        torch.empty(4, 2048, dtype=torch.float8_e4m3fn),
+        torch.empty(4, 32, 2, dtype=torch.uint8),
+    )
+    assert backend._can_use_flashinfer_li_prolog(hidden, q_c_fp8, hidden, cos, sin, metadata, True)
+    bad_scale = (
+        torch.empty(4, 2048, dtype=torch.float8_e4m3fn),
+        torch.empty(4, 32, dtype=torch.float32),
+    )
+    assert not backend._can_use_flashinfer_li_prolog(hidden, bad_scale, hidden, cos, sin, metadata, True)
+
+
+def test_flashinfer_li_prolog_bridges_operator_outputs(monkeypatch):
+    backend = _make_li_prolog_backend(monkeypatch)
+    hidden, q_c, cos, sin, metadata = _make_li_prolog_inputs()
+    weights = torch.empty(4, 32, dtype=torch.float32)
+    k_li = torch.empty(4, 1, 1, 128, dtype=torch.float8_e4m3fn)
+    k_li_scale = torch.ones(4, 1, 1, 1, dtype=torch.float32)
+    q_li = torch.empty(4, 32, 128, dtype=torch.float8_e4m3fn)
+    q_li_scale = torch.ones(4, 32, dtype=torch.float32)
+    op = Mock(return_value=(weights, k_li, k_li_scale, q_li, q_li_scale))
+    monkeypatch.setattr(indexer_module, "_get_flashinfer_li_prolog_op", lambda: op)
+
+    result = backend._try_flashinfer_li_prolog(hidden, q_c, hidden, cos, sin, metadata, True)
+
+    assert result is not None
+    actual_k_li, actual_k_li_scale, actual_q_result, actual_weights = result
+    assert actual_k_li.shape == (4, 128)
+    assert actual_k_li_scale.shape == (4, 1)
+    actual_q_li, actual_q_li_scale, actual_q_shape = actual_q_result
+    assert actual_q_li is q_li
+    assert actual_q_li_scale is q_li_scale
+    assert actual_q_shape == (4, 32, 128)
+    assert actual_weights is weights
+    assert op.call_args.kwargs == {"norm_eps": 1e-6, "is_neox_style": False}
+
+
+def test_flashinfer_li_prolog_k_norm_cache_uses_fp32_buffers():
+    backend = AscendSFAIndexerBackend.__new__(AscendSFAIndexerBackend)
+    torch.nn.Module.__init__(backend)
+    backend.register_buffer("_li_prolog_k_norm_weight", None, persistent=False)
+    backend.register_buffer("_li_prolog_k_norm_bias", None, persistent=False)
+    backend.head_dim = 128
+    backend.k_norm = SimpleNamespace(
+        weight=torch.ones(128, dtype=torch.bfloat16),
+        bias=torch.zeros(128, dtype=torch.bfloat16),
+    )
+
+    backend._cache_li_prolog_k_norm_weights()
+
+    assert backend._li_prolog_k_norm_weight.dtype == torch.float32
+    assert backend._li_prolog_k_norm_bias.dtype == torch.float32
+    backend.k_norm = SimpleNamespace(weight=torch.ones(64), bias=torch.zeros(64))
+    backend._cache_li_prolog_k_norm_weights()
+    assert backend._li_prolog_k_norm_weight is None
+    assert backend._li_prolog_k_norm_bias is None
+
+
 def test_sfa_indexer_backend_contract():
     assert AscendSFAIndexerBackend.accept_output_buffer
     assert AscendSFAIndexerBackend.get_name() == "ASCEND_SFA_INDEXER"

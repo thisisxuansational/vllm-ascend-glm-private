@@ -50,11 +50,14 @@ def test_sparse_decode_switches_are_independent_and_opt_in():
     catlass = AscendFusionConfig(fusion_ops_catlass_qsfa=True)
     qsfa = AscendFusionConfig(fusion_ops_tilelang_qsfa=True)
     qli = AscendFusionConfig(fusion_ops_tilelang_qli=True)
+    prolog = AscendFusionConfig(fusion_ops_flashinfer_lightning_indexer_prolog_dcp=True)
     assert not (default.fusion_ops_tilelang_qsfa or default.fusion_ops_tilelang_qli)
     assert not default.fusion_ops_catlass_qsfa
+    assert not default.fusion_ops_flashinfer_lightning_indexer_prolog_dcp
     assert catlass.fusion_ops_catlass_qsfa and not catlass.fusion_ops_tilelang_qsfa
     assert qsfa.fusion_ops_tilelang_qsfa and not qsfa.fusion_ops_tilelang_qli
     assert qli.fusion_ops_tilelang_qli and not qli.fusion_ops_tilelang_qsfa
+    assert prolog.fusion_ops_flashinfer_lightning_indexer_prolog_dcp
     assert not (qsfa.fusion_ops_two_bank_mla or qli.fusion_ops_two_bank_mla)
 
 
