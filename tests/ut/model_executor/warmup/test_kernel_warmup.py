@@ -262,6 +262,42 @@ def test_runtime_combine_matches_registered_warmup(device_type, dtype, route, ex
     assert owner.key_from_launch(*args, **launch.call_args.kwargs) in registered[owner]
 
 
+@pytest.mark.parametrize("tokens", [1, 3, 17])
+def test_packed_merge_matches_registered_warmup(tokens):
+    local_heads, head_dim, dcp_size = 8, 512, 8
+    registry = _register_dcp_warmup(
+        dtype=torch.bfloat16,
+        local_heads=local_heads,
+        head_dim=head_dim,
+        scatter_size=dcp_size,
+        pcp_size=1,
+        max_tokens=33,
+        from_stats=False,
+    )
+    registered = _dcp_warmup_keys(registry)
+    owner = next(owner for owner in registered if owner.kernel is dcp_warmup._fused_merge_kernel)
+    output_words = local_heads * 256
+    peer_words = tokens * (output_words + local_heads)
+    recv = torch.zeros((dcp_size, peer_words), dtype=torch.int32)
+    parts, stats, token_dim = dcp_a2a._packed_dcp_merge_views(recv, tokens, local_heads, dcp_size)
+
+    def to_warmup(tensor):
+        return dcp_warmup._Tensor(
+            tensor.dtype,
+            aligned=(tensor.storage_offset() * tensor.element_size()) % 16 == 0,
+            shape=tuple(tensor.shape),
+            strides=tuple(tensor.stride()),
+        )
+
+    result = dcp_warmup._Tensor(torch.float32, shape=(tokens, local_heads, head_dim))
+    launch = MagicMock()
+    dcp_warmup._launch_fused_merge(to_warmup(parts), to_warmup(stats), result, token_dim, 24, launch)
+    launch.assert_called_once()
+    kernel, grid, *args = launch.call_args.args
+    assert kernel is dcp_warmup._fused_merge_kernel
+    assert owner.key_from_launch(*args, **launch.call_args.kwargs) in registered[owner]
+
+
 @pytest.mark.parametrize(
     "dtype,local_heads,head_dim,scatter_size,pcp_size,from_stats,mla,max_tokens",
     [

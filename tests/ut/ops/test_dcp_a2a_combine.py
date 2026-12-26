@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -286,3 +287,133 @@ def test_combine_launch_preserves_scalar_modes(dtype, scatter_dim, dim, return_l
     dcp_a2a._launch_fused_dcp_lse_combine(recv, output, dim, scatter_dim, return_lse, local, local_lse, 40, launch)
     launch.assert_called_once()
     assert launch.call_args.args[0] is dcp_a2a._fused_dcp_lse_combine_kernel
+
+
+def test_packed_dcp_views_map_peer_words():
+    tokens, local_heads, dcp_size = 3, 2, 2
+    head_dim = 512
+    output_words = local_heads * 256
+    peer_words = tokens * (output_words + local_heads)
+    recv = torch.zeros((dcp_size, peer_words), dtype=torch.int32)
+    parts, stats = dcp_a2a._packed_dcp_views(recv, tokens, local_heads, dcp_size)
+    assert parts.shape == (dcp_size, tokens, local_heads, head_dim)
+    assert parts.stride() == (peer_words * 2, local_heads * head_dim, head_dim, 1)
+    assert parts.dtype == torch.bfloat16
+    assert stats.shape == (dcp_size, tokens, local_heads)
+    assert stats.stride() == (peer_words, local_heads, 1)
+    assert stats.storage_offset() == tokens * output_words
+    assert stats.dtype == torch.float32
+
+    recv.view(torch.bfloat16)[0, 7] = 1.5
+    assert parts[0, 0, 0, 7].item() == 1.5
+    recv.view(torch.float32)[1, tokens * output_words + 2 * local_heads + 1] = 3.25
+    assert stats[1, 2, 1].item() == 3.25
+
+
+@pytest.mark.parametrize("return_lse", [False, True])
+def test_packed_dcp_merge_single_token_uses_native_views(monkeypatch, return_lse):
+    tokens, local_heads, dcp_size = 1, 2, 2
+    output_words = local_heads * 256
+    peer_words = tokens * (output_words + local_heads)
+    recv = torch.zeros((dcp_size, peer_words), dtype=torch.int32)
+    stats_flat = recv.view(torch.float32)
+    for rank in range(dcp_size):
+        for head in range(local_heads):
+            stats_flat[rank, output_words + head] = float(rank + head)
+    seen = {}
+
+    def merge(parts, stats, token_dim):
+        seen["parts"] = parts
+        seen["stats"] = stats
+        seen["token_dim"] = token_dim
+        return torch.ones((tokens, local_heads, 512), dtype=torch.float32)
+
+    monkeypatch.setattr(dcp_a2a, "fused_merge", merge)
+    result = dcp_a2a._merge_packed_dcp_recv(recv, tokens, local_heads, dcp_size, return_lse)
+    assert seen["token_dim"] == 2
+    assert seen["parts"].shape == (dcp_size, local_heads, 1, 512)
+    assert seen["parts"].stride() == (peer_words * 2, 512, 512, 1)
+    assert seen["stats"].shape == (dcp_size, local_heads, 1)
+    assert seen["stats"].stride() == (peer_words, 1, 1)
+    assert seen["stats"].storage_offset() == output_words
+    if return_lse:
+        expected = torch.logsumexp(seen["stats"].transpose(1, 2), dim=0).unsqueeze(-1)
+        assert result.shape == (tokens, local_heads, 513)
+        assert torch.equal(result[..., :512], torch.ones((tokens, local_heads, 512)))
+        assert torch.allclose(result[..., 512:], expected)
+    else:
+        assert result.shape == (tokens, local_heads, 512)
+
+
+@pytest.mark.parametrize("return_lse", [False, True])
+def test_packed_dcp_merge_uses_token_major_views(monkeypatch, return_lse):
+    tokens, local_heads, dcp_size = 3, 2, 2
+    peer_words = tokens * (local_heads * 256 + local_heads)
+    recv = torch.zeros((dcp_size, peer_words), dtype=torch.int32)
+    stats_flat = recv.view(torch.float32)
+    for rank in range(dcp_size):
+        base = tokens * local_heads * 256
+        for index in range(tokens * local_heads):
+            stats_flat[rank, base + index] = float(rank + index)
+    seen = {}
+
+    def merge(parts, stats, token_dim):
+        seen["parts"] = parts
+        seen["stats"] = stats
+        seen["token_dim"] = token_dim
+        return torch.ones((tokens, local_heads, 512), dtype=torch.float32)
+
+    monkeypatch.setattr(dcp_a2a, "fused_merge", merge)
+    result = dcp_a2a._merge_packed_dcp_recv(recv, tokens, local_heads, dcp_size, return_lse)
+    assert seen["token_dim"] == 1
+    assert seen["parts"].shape == (dcp_size, tokens, local_heads, 512)
+    assert seen["stats"].shape == (dcp_size, tokens, local_heads)
+    if return_lse:
+        expected = torch.logsumexp(seen["stats"], dim=0).unsqueeze(-1)
+        assert result.shape == (tokens, local_heads, 513)
+        assert torch.equal(result[..., :512], torch.ones((tokens, local_heads, 512)))
+        assert torch.allclose(result[..., 512:], expected)
+    else:
+        assert result.shape == (tokens, local_heads, 512)
+
+
+def test_packed_dcp_fused_validates_send(monkeypatch):
+    tokens, local_heads = 4, 1
+    peer_words = tokens * (local_heads * 256 + local_heads)
+    with pytest.raises(ValueError, match="INT32"):
+        dcp_a2a.dcp_a2a_packed_fused(torch.empty((1, peer_words), dtype=torch.float32), tokens, local_heads, 1, "dcp")
+    with pytest.raises(ValueError, match="NPU"):
+        dcp_a2a.dcp_a2a_packed_fused(torch.empty((1, peer_words), dtype=torch.int32), tokens, local_heads, 1, "dcp")
+    with FakeTensorMode():
+        send = torch.empty((1, peer_words), dtype=torch.int32, device="npu:0")
+        with pytest.raises(ValueError, match="positive tokens"):
+            dcp_a2a.dcp_a2a_packed_fused(send, 0, local_heads, 1, "dcp")
+        with pytest.raises(ValueError, match="positive local_heads"):
+            dcp_a2a.dcp_a2a_packed_fused(send, tokens, 0, 1, "dcp")
+        with pytest.raises(ValueError, match="positive dcp_size"):
+            dcp_a2a.dcp_a2a_packed_fused(send, tokens, local_heads, 0, "dcp")
+        with pytest.raises(ValueError, match="must have shape"):
+            dcp_a2a.dcp_a2a_packed_fused(send, tokens + 1, local_heads, 1, "dcp")
+
+    monkeypatch.setattr(dcp_a2a, "_groups", {})
+    with FakeTensorMode():
+        send = torch.empty((2, peer_words), dtype=torch.int32, device="npu:0")
+        with pytest.raises(RuntimeError, match="not registered"):
+            dcp_a2a.dcp_a2a_packed_fused(send, tokens, local_heads, 2, "dcp")
+    monkeypatch.setattr(
+        dcp_a2a,
+        "_groups",
+        {"dcp": lambda: SimpleNamespace(device_group=object(), world_size=3)},
+    )
+    with FakeTensorMode():
+        send = torch.empty((2, peer_words), dtype=torch.int32, device="npu:0")
+        with pytest.raises(RuntimeError, match="group size does not match"):
+            dcp_a2a.dcp_a2a_packed_fused(send, tokens, local_heads, 2, "dcp")
+
+
+def test_packed_dcp_fused_fake_layout():
+    send = torch.empty((2, 10), dtype=torch.int32, device="meta")
+    output = dcp_a2a.dcp_a2a_packed_fused_fake(send, 1, 2, 2, "dcp", return_lse=True)
+    assert output.shape == (1, 2, 513)
+    assert output.dtype == torch.float32
+    assert output.device == send.device

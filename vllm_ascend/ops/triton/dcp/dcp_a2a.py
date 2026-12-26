@@ -832,6 +832,62 @@ def dcp_a2a_fused(
     )
 
 
+def _packed_dcp_views(recv: torch.Tensor, tokens: int, local_heads: int, dcp_size: int):
+    head_words = 256
+    head_dim = head_words * 2
+    output_words = local_heads * head_words
+    peer_words = tokens * (output_words + local_heads)
+    parts = recv.view(torch.bfloat16).as_strided(
+        (dcp_size, tokens, local_heads, head_dim),
+        (peer_words * 2, local_heads * head_dim, head_dim, 1),
+    )
+    stats = recv.view(torch.float32).as_strided(
+        (dcp_size, tokens, local_heads),
+        (peer_words, local_heads, 1),
+        storage_offset=tokens * output_words,
+    )
+    return parts, stats
+
+
+def _packed_dcp_merge_views(recv: torch.Tensor, tokens: int, local_heads: int, dcp_size: int):
+    if tokens != 1:
+        parts, stats = _packed_dcp_views(recv, tokens, local_heads, dcp_size)
+        return parts, stats, 1
+    head_words = 256
+    head_dim = head_words * 2
+    output_words = local_heads * head_words
+    peer_words = tokens * (output_words + local_heads)
+    parts = recv.view(torch.bfloat16).as_strided(
+        (dcp_size, local_heads, tokens, head_dim),
+        (peer_words * 2, head_dim, head_dim, 1),
+    )
+    stats = recv.view(torch.float32).as_strided(
+        (dcp_size, local_heads, tokens),
+        (peer_words, 1, 1),
+        storage_offset=tokens * output_words,
+    )
+    return parts, stats, 2
+
+
+def _merge_packed_dcp_recv(
+    recv: torch.Tensor,
+    tokens: int,
+    local_heads: int,
+    dcp_size: int,
+    return_lse: bool,
+) -> torch.Tensor:
+    parts, stats, token_dim = _packed_dcp_merge_views(recv, tokens, local_heads, dcp_size)
+    merged = fused_merge(parts, stats, token_dim=token_dim)
+    if not return_lse:
+        return merged
+    if token_dim == 2:
+        _, lse_stats = _packed_dcp_views(recv, tokens, local_heads, dcp_size)
+    else:
+        lse_stats = stats
+    lse = torch.logsumexp(lse_stats, dim=0).unsqueeze(-1)
+    return torch.cat((merged, lse), dim=-1)
+
+
 def dcp_a2a_packed_fused(
     send: torch.Tensor,
     tokens: int,
@@ -844,7 +900,7 @@ def dcp_a2a_packed_fused(
     if send.dtype != torch.int32 or send.ndim != 2 or not send.is_contiguous():
         raise ValueError("Packed DCP send must be a contiguous INT32 [dcp_size, peer_words] tensor.")
     if send.device.type != "npu":
-        raise RuntimeError(f"Packed DCP exchange requires an NPU tensor, got {send.device}.")
+        raise ValueError(f"Packed DCP exchange requires an NPU tensor, got {send.device}.")
     if not isinstance(tokens, int) or isinstance(tokens, bool) or tokens <= 0:
         raise ValueError(f"Packed DCP exchange requires positive tokens, got {tokens}.")
     if not isinstance(local_heads, int) or isinstance(local_heads, bool) or local_heads <= 0:
@@ -852,7 +908,6 @@ def dcp_a2a_packed_fused(
     if not isinstance(dcp_size, int) or isinstance(dcp_size, bool) or dcp_size <= 0:
         raise ValueError(f"Packed DCP exchange requires positive dcp_size, got {dcp_size}.")
     head_words = 256
-    head_dim = head_words * 2
     output_words = local_heads * head_words
     peer_words = tokens * (output_words + local_heads)
     if tuple(send.shape) != (dcp_size, peer_words):
@@ -874,20 +929,7 @@ def dcp_a2a_packed_fused(
         dist.all_to_all_single(recv, send, group=group.device_group)
     else:
         recv = send
-    parts = recv.view(torch.bfloat16).as_strided(
-        (dcp_size, tokens, local_heads, head_dim),
-        (peer_words * 2, local_heads * head_dim, head_dim, 1),
-    )
-    stats = recv.view(torch.float32).as_strided(
-        (dcp_size, tokens, local_heads),
-        (peer_words, local_heads, 1),
-        storage_offset=tokens * output_words,
-    )
-    merged = fused_merge(parts, stats, token_dim=1, return_lse=return_lse)
-    if return_lse:
-        output, lse = merged
-        return torch.cat((output, lse), dim=-1)
-    return merged
+    return _merge_packed_dcp_recv(recv, tokens, local_heads, dcp_size, return_lse)
 
 
 def dcp_a2a_packed_fused_fake(

@@ -116,7 +116,7 @@ def _output_and_lse(dtype, tokens, heads, head_dim, layout):
     )
 
 
-def _record_exchange(output, lse, softmax_sum, ranks, vector_cores, launch, flashinfer_qsfa=False):
+def _record_exchange(output, lse, softmax_sum, ranks, vector_cores, launch):
     tokens, heads, head_dim = output.shape
     local_heads = heads // ranks
     head_words = head_dim // 2
@@ -161,23 +161,6 @@ def _record_exchange(output, lse, softmax_sum, ranks, vector_cores, launch, flas
         token_dim = 1
     result = _Tensor(torch.float32, shape=(tokens, local_heads, head_dim))
     _launch_fused_merge(parts, stats, result, token_dim, vector_cores, launch)
-    if flashinfer_qsfa:
-        if tokens == 1:
-            packed_parts = _Tensor(
-                output.dtype,
-                shape=(ranks, 1, local_heads, head_dim),
-                strides=(peer_words * 2, local_heads * head_dim, head_dim, 1),
-            )
-            packed_stats = _Tensor(
-                torch.float32,
-                aligned=(output_words * 4) % 16 == 0,
-                shape=(ranks, 1, local_heads),
-                strides=(peer_words, local_heads, 1),
-            )
-        else:
-            packed_parts, packed_stats = parts, stats
-        packed_lse = _Tensor(torch.float32, shape=(tokens, local_heads, 1))
-        _launch_fused_merge(packed_parts, packed_stats, result, 1, vector_cores, launch, lse_result=packed_lse)
 
 
 def _record_dcp_layout(
@@ -193,14 +176,13 @@ def _record_dcp_layout(
     vector_cores,
     record,
     masked_output=False,
-    flashinfer_qsfa=False,
 ):
     """One owner layout, routed through the production launch constructors."""
     heads = local_heads * scatter_size
     partial, lse = _output_and_lse(dtype, tokens, heads, head_dim, layout)
     softmax_sum = lse if from_stats else None
     if _use_fast_exchange(partial, lse, scatter_size, 1, None if pcp_size == 1 else True, False, False):
-        _record_exchange(partial, lse, softmax_sum, scatter_size, vector_cores, record, flashinfer_qsfa=flashinfer_qsfa)
+        _record_exchange(partial, lse, softmax_sum, scatter_size, vector_cores, record)
         if not mla:
             return
     # SFA uses this path when fast exchange is ineligible. MLA's split
@@ -236,7 +218,6 @@ def register_dcp_warmup(
     mla=False,
     decode_buckets=None,
     masked_output=False,
-    flashinfer_qsfa=False,
 ):
     """Register SFA and MLA owners' reachable output-merge layouts.
 
@@ -289,7 +270,6 @@ def register_dcp_warmup(
                     vector_cores,
                     record,
                     masked_output=masked_output,
-                    flashinfer_qsfa=flashinfer_qsfa,
                 )
     finally:
         end_a3_static_warmup()
