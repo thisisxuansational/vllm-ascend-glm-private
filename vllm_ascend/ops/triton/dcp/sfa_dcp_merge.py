@@ -25,6 +25,7 @@ def _fused_merge_kernel(
     out_ptr,
     lse_ptr,
     result_ptr,
+    lse_out_ptr,
     out_stride_rank,
     out_stride_axis1,
     out_stride_axis2,
@@ -37,6 +38,7 @@ def _fused_merge_kernel(
     RANKS: tl.constexpr,
     NATIVE_LAYOUT: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    RETURN_LSE: tl.constexpr,
 ):
     pid = tl.program_id(0)
     rank_ids = tl.arange(0, RANKS)
@@ -75,21 +77,51 @@ def _fused_merge_kernel(
             values = tl.where(get_element(finite, (rank,)), values, 0.0)
             result += values * weight
         tl.store(result_ptr + (token * head_count + head) * head_dim + dim, result, mask=mask)
+        if RETURN_LSE:
+            if tile % tl.cdiv(head_dim, BLOCK_D) == 0:
+                merged_lse = tl.where(denominator > 0.0, safe_max + tl.log(denominator), -float("inf"))
+                tl.store(lse_out_ptr + token * head_count + head, merged_lse)
 
 
-def fused_merge(out_recv: torch.Tensor, lse_recv: torch.Tensor, token_dim: int) -> torch.Tensor:
+def fused_merge(
+    out_recv: torch.Tensor,
+    lse_recv: torch.Tensor,
+    token_dim: int,
+    return_lse: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Merge the validated rank/token/head payload produced by exchange."""
     if token_dim == 2:
         _, heads, tokens, head_dim = out_recv.shape
     else:
         _, tokens, heads, head_dim = out_recv.shape
     result = torch.empty((tokens, heads, head_dim), dtype=torch.float32, device=out_recv.device)
+    lse_result = (
+        torch.empty((tokens, heads, 1), dtype=torch.float32, device=out_recv.device)
+        if return_lse
+        else None
+    )
     init_device_properties_triton()
-    _launch_fused_merge(out_recv, lse_recv, result, token_dim, get_vectorcore_num(), _launch_kernel)
-    return result
+    _launch_fused_merge(
+        out_recv,
+        lse_recv,
+        result,
+        token_dim,
+        get_vectorcore_num(),
+        _launch_kernel,
+        lse_result=lse_result,
+    )
+    return (result, lse_result) if lse_result is not None else result
 
 
-def _launch_fused_merge(out_recv, lse_recv, result, token_dim, vector_cores, launch):
+def _launch_fused_merge(
+    out_recv,
+    lse_recv,
+    result,
+    token_dim,
+    vector_cores,
+    launch,
+    lse_result=None,
+):
     """Reuse the exact received-view strides during startup compilation."""
     ranks = out_recv.shape[0]
     tokens, heads, head_dim = result.shape
@@ -104,6 +136,7 @@ def _launch_fused_merge(out_recv, lse_recv, result, token_dim, vector_cores, lau
         out_recv,
         lse_recv,
         result,
+        lse_result if lse_result is not None else result,
         # Eligibility guarantees unit innermost strides. The result is always
         # allocated contiguous, so those strides need no kernel arguments.
         out_recv.stride(0),
@@ -118,4 +151,5 @@ def _launch_fused_merge(out_recv, lse_recv, result, token_dim, vector_cores, lau
         RANKS=ranks,
         NATIVE_LAYOUT=native_layout,
         BLOCK_D=block_d,
+        RETURN_LSE=lse_result is not None,
     )

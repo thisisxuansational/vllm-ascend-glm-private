@@ -23,6 +23,7 @@ from vllm_ascend.ops.triton.dcp.dcp_a2a_rank_tiled import (
 )
 from vllm_ascend.ops.triton.dcp.dcp_jit import _launch_kernel
 from vllm_ascend.ops.triton.dcp.sfa_dcp_exchange import can_exchange, exchange
+from vllm_ascend.ops.triton.dcp.sfa_dcp_merge import fused_merge
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
 
 # Fallback decode token buckets from the merged DCP decode budget (#16350).
@@ -831,6 +832,80 @@ def dcp_a2a_fused(
     )
 
 
+def dcp_a2a_packed_fused(
+    send: torch.Tensor,
+    tokens: int,
+    local_heads: int,
+    dcp_size: int,
+    group_name: str,
+    return_lse: bool = False,
+) -> torch.Tensor:
+    """Exchange a glm54_qsfa peer-packed send buffer and merge its ranks."""
+    if send.dtype != torch.int32 or send.ndim != 2 or not send.is_contiguous():
+        raise ValueError("Packed DCP send must be a contiguous INT32 [dcp_size, peer_words] tensor.")
+    if send.device.type != "npu":
+        raise RuntimeError(f"Packed DCP exchange requires an NPU tensor, got {send.device}.")
+    if not isinstance(tokens, int) or isinstance(tokens, bool) or tokens <= 0:
+        raise ValueError(f"Packed DCP exchange requires positive tokens, got {tokens}.")
+    if not isinstance(local_heads, int) or isinstance(local_heads, bool) or local_heads <= 0:
+        raise ValueError(f"Packed DCP exchange requires positive local_heads, got {local_heads}.")
+    if not isinstance(dcp_size, int) or isinstance(dcp_size, bool) or dcp_size <= 0:
+        raise ValueError(f"Packed DCP exchange requires positive dcp_size, got {dcp_size}.")
+    head_words = 256
+    head_dim = head_words * 2
+    output_words = local_heads * head_words
+    peer_words = tokens * (output_words + local_heads)
+    if tuple(send.shape) != (dcp_size, peer_words):
+        raise ValueError(
+            f"Packed DCP send must have shape {(dcp_size, peer_words)}, got {tuple(send.shape)}."
+        )
+    if dcp_size > 1:
+        group_ref = _groups.get(group_name)
+        if group_ref is None:
+            raise RuntimeError(f"DCP fused A2A group {group_name!r} is not registered.")
+        group = group_ref()
+        if group is None or group.device_group is None:
+            raise RuntimeError(f"DCP fused A2A group {group_name!r} is unavailable.")
+        if group.world_size != dcp_size:
+            raise RuntimeError(
+                f"DCP fused A2A group size does not match dcp_size: group={group.world_size}, dcp_size={dcp_size}."
+            )
+        recv = torch.empty_like(send)
+        dist.all_to_all_single(recv, send, group=group.device_group)
+    else:
+        recv = send
+    parts = recv.view(torch.bfloat16).as_strided(
+        (dcp_size, tokens, local_heads, head_dim),
+        (peer_words * 2, local_heads * head_dim, head_dim, 1),
+    )
+    stats = recv.view(torch.float32).as_strided(
+        (dcp_size, tokens, local_heads),
+        (peer_words, local_heads, 1),
+        storage_offset=tokens * output_words,
+    )
+    merged = fused_merge(parts, stats, token_dim=1, return_lse=return_lse)
+    if return_lse:
+        output, lse = merged
+        return torch.cat((output, lse), dim=-1)
+    return merged
+
+
+def dcp_a2a_packed_fused_fake(
+    send: torch.Tensor,
+    tokens: int,
+    local_heads: int,
+    dcp_size: int,
+    group_name: str,
+    return_lse: bool = False,
+) -> torch.Tensor:
+    del dcp_size, group_name
+    return torch.empty(
+        (tokens, local_heads, 512 + int(return_lse)),
+        dtype=torch.float32,
+        device=send.device,
+    )
+
+
 def dcp_a2a_fused_fake(
     partial_output: torch.Tensor,
     softmax_lse: torch.Tensor,
@@ -882,6 +957,14 @@ direct_register_custom_op(
     op_name="dcp_a2a_fused",
     op_func=dcp_a2a_fused,
     fake_impl=dcp_a2a_fused_fake,
+    mutates_args=[],
+    dispatch_key="PrivateUse1",
+)
+
+direct_register_custom_op(
+    op_name="dcp_a2a_packed_fused",
+    op_func=dcp_a2a_packed_fused,
+    fake_impl=dcp_a2a_packed_fused_fake,
     mutates_args=[],
     dispatch_key="PrivateUse1",
 )

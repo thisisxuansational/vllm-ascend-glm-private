@@ -116,6 +116,7 @@ def _register_dspark_swa_indices_warmup(worker: NPUWorker) -> int:
 
 def _register_dcp_warmup(worker: NPUWorker) -> None:
     """Bind target and draft attention owners after their group/layout setup."""
+    from vllm_ascend.ascend_config import get_ascend_config
     from vllm_ascend.attention.context_parallel.mla_cp import AscendMlaDCPImpl
     from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPImpl
     from vllm_ascend.ops.triton.dcp.dcp_warmup import register_dcp_warmup
@@ -164,6 +165,13 @@ def _register_dcp_warmup(worker: NPUWorker) -> None:
                 from_stats=from_stats,
                 mla=mla,
                 masked_output=masked_output,
+                flashinfer_qsfa=(
+                    not mla
+                    and pcp_size == 1
+                    and impl.enable_sparse_sfa_c8
+                    and not impl.enable_sparse_sfa_turboquant
+                    and bool(get_ascend_config().ascend_fusion_config.fusion_ops_flashinfer_qsfa)
+                ),
                 # Graph padding makes these the token counts the combine sees.
                 decode_buckets=getattr(config.compilation_config, "cudagraph_capture_sizes", None),
             )
