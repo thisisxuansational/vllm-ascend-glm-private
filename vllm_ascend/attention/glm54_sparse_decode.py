@@ -6,8 +6,11 @@ from typing import TYPE_CHECKING
 import torch
 import torch.nn.functional as F
 from vllm.config.compilation import CUDAGraphMode
+from vllm.distributed import get_pcp_group
 from vllm.forward_context import get_forward_context
+from vllm.logger import logger
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.device.device_config import is_950
 
@@ -29,6 +32,215 @@ QSFA_SCALE = 0.0625
 QLI_QUERY_TOKENS = 5
 QLI_MAX_BATCH = 64
 QLI_KV_LENGTHS = (16384, 921600)
+
+FLASHINFER_QSFA_SUPPORTED_HEADS = (8, 16, 32, 64, 128, 256, 512)
+
+_FLASHINFER_QSFA_OP = None
+_FLASHINFER_QSFA_UNAVAILABLE = False
+_FLASHINFER_QSFA_WARNED = False
+
+
+def get_flashinfer_qsfa_op():
+    global _FLASHINFER_QSFA_OP, _FLASHINFER_QSFA_UNAVAILABLE, _FLASHINFER_QSFA_WARNED
+    if _FLASHINFER_QSFA_UNAVAILABLE:
+        return None
+    if _FLASHINFER_QSFA_OP is not None:
+        return _FLASHINFER_QSFA_OP
+    try:
+        from flashinfer.glm_v5 import glm54_qsfa
+    except Exception as exc:
+        _FLASHINFER_QSFA_UNAVAILABLE = True
+        if not _FLASHINFER_QSFA_WARNED:
+            _FLASHINFER_QSFA_WARNED = True
+            logger.warning(
+                "flashinfer.glm_v5.glm54_qsfa is unavailable; using the existing attention path: %s",
+                exc,
+            )
+        return None
+    _FLASHINFER_QSFA_OP = glm54_qsfa
+    return glm54_qsfa
+
+
+def glm54_configured_index_topk(vllm_config) -> int:
+    model_config = getattr(vllm_config, "model_config", None)
+    for config in (
+        getattr(model_config, "hf_text_config", None),
+        getattr(model_config, "hf_config", None),
+    ):
+        index_topk = getattr(config, "index_topk", None)
+        if isinstance(index_topk, int) and index_topk > 0:
+            return index_topk
+    return 0
+
+
+def flashinfer_qsfa_environment_eligible(
+    vllm_config,
+    attn_metadata,
+    *,
+    enable_sparse_sfa_turboquant: bool,
+    enable_sparse_sfa_c8: bool,
+    dcp_size: int,
+    dcp_rank: int,
+    interleave: int,
+    dcp_group,
+    allow_pcp: bool,
+    local_topk: bool,
+    kv_gather_pending: bool,
+    configured_topk: int | None,
+    kv_lora_rank: int,
+    qk_rope_head_dim: int,
+    tile_size: int,
+    packed_kv_head_dim: int,
+) -> bool:
+    if not get_ascend_config().ascend_fusion_config.fusion_ops_flashinfer_qsfa:
+        return False
+    if not is_950():
+        return False
+    model_config = getattr(vllm_config, "model_config", None)
+    hf_text_config = getattr(model_config, "hf_text_config", None)
+    if getattr(hf_text_config, "model_type", None) != "glm_loop_text":
+        return False
+    if (
+        get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.NONE
+        or torch.npu.is_current_stream_capturing()
+    ):
+        return False
+    if enable_sparse_sfa_turboquant or not enable_sparse_sfa_c8:
+        return False
+    if not allow_pcp and get_pcp_group().world_size != 1:
+        return False
+    if not (1 <= dcp_size <= 8):
+        return False
+    if dcp_size > 1 and dcp_group is None:
+        return False
+    if not (0 <= dcp_rank < dcp_size) or interleave < 1:
+        return False
+    if local_topk or kv_gather_pending:
+        return False
+    if kv_lora_rank != 512 or qk_rope_head_dim != 64:
+        return False
+    if tile_size != 128 or packed_kv_head_dim != 656:
+        return False
+    if configured_topk is None:
+        configured_topk = glm54_configured_index_topk(vllm_config)
+    if configured_topk != 2048:
+        return False
+    if getattr(attn_metadata, "num_actual_tokens", -1) != getattr(attn_metadata, "num_input_tokens", -2):
+        return False
+    if getattr(attn_metadata, "block_size", 0) != 128:
+        return False
+    if (
+        getattr(attn_metadata, "num_prefills", 0) != 0
+        or getattr(attn_metadata, "pcp_has_global_prefill", False)
+    ):
+        return False
+    return True
+
+
+def flashinfer_qsfa_tensor_eligible(
+    ql_nope,
+    q_pe,
+    packed_query,
+    kv_cache,
+    topk_indices,
+    block_table,
+    kv_lengths,
+    query_lengths,
+    attn_metadata,
+    *,
+    dcp_size: int,
+) -> bool:
+    if ql_nope.dtype != torch.bfloat16 or q_pe is None or q_pe.dtype != torch.bfloat16:
+        return False
+    if ql_nope.device.type != "npu":
+        return False
+    if ql_nope.ndim != 3 or q_pe.ndim != 3 or ql_nope.shape[:2] != q_pe.shape[:2]:
+        return False
+    if ql_nope.shape[-1] != 512 or q_pe.shape[-1] != 64:
+        return False
+    if packed_query is None or packed_query.dtype != torch.bfloat16:
+        return False
+    if packed_query.ndim != 3 or packed_query.shape[2] != 576 or not packed_query.is_contiguous():
+        return False
+    heads, tokens, _ = packed_query.shape
+    if heads not in FLASHINFER_QSFA_SUPPORTED_HEADS or not (1 <= tokens <= 1024):
+        return False
+    if heads % dcp_size:
+        return False
+    if q_pe.device != ql_nope.device or packed_query.device != ql_nope.device:
+        return False
+    if tokens != ql_nope.shape[0]:
+        return False
+    if kv_cache is None or len(kv_cache) == 0:
+        return False
+    kv = kv_cache[0]
+    if kv.device != ql_nope.device or kv.dtype != torch.float8_e4m3fn:
+        return False
+    if kv.ndim != 4 or tuple(kv.shape[1:]) != (128, 1, 656) or not kv.is_contiguous():
+        return False
+    if topk_indices.device != ql_nope.device:
+        return False
+    if topk_indices.dtype != torch.int32 or not topk_indices.is_contiguous():
+        return False
+    if tuple(topk_indices.shape) not in ((tokens, 2048), (tokens, 1, 2048)):
+        return False
+    if block_table is None or block_table.dtype not in (torch.int32, torch.uint16):
+        return False
+    if block_table.ndim != 2 or not block_table.is_contiguous() or block_table.device != ql_nope.device:
+        return False
+    batch = block_table.shape[0]
+    if batch <= 0:
+        return False
+    if kv_lengths is None or kv_lengths.dtype != torch.int32 or kv_lengths.ndim != 1:
+        return False
+    if kv_lengths.device != ql_nope.device:
+        return False
+    if kv_lengths.numel() != batch or not kv_lengths.is_contiguous():
+        return False
+    if query_lengths is None or query_lengths.dtype != torch.int32:
+        return False
+    if query_lengths.device != ql_nope.device:
+        return False
+    if query_lengths.ndim != 1 or query_lengths.numel() not in (batch, batch + 1):
+        return False
+    if not query_lengths.is_contiguous():
+        return False
+    return True
+
+
+def run_flashinfer_qsfa(
+    op,
+    packed_query,
+    kv,
+    topk_indices,
+    block_table,
+    query_lengths,
+    kv_lengths,
+    *,
+    scale,
+    dcp_size,
+    dcp_rank,
+    interleave,
+):
+    return op(
+        packed_query,
+        kv,
+        topk_indices,
+        block_table,
+        query_lengths,
+        kv_lengths,
+        scale_value=scale,
+        dcp_size=dcp_size,
+        dcp_rank=dcp_rank,
+        interleave=interleave,
+        cumulative_q=True,
+        cumulative_kv=False,
+        backend="catlass_dsl",
+    )
+
+
+def unpack_flashinfer_qsfa_single_rank(send, tokens, heads):
+    return send[0, : tokens * heads * 256].view(torch.bfloat16).view(tokens, heads, 512)
 
 
 def supports_glm54_sparse_decode(vllm_config: "VllmConfig", *, allow_pcp: bool = False) -> bool:

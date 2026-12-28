@@ -36,12 +36,17 @@ from vllm_ascend.attention.glm54_sparse_decode import (
     CATLASS_QSFA_TABLE_WIDTH,
     QSFA_MAX_BATCH,
     QSFA_QUERY_TOKENS,
+    flashinfer_qsfa_environment_eligible,
+    flashinfer_qsfa_tensor_eligible,
     get_catlass_qsfa_query_offsets,
+    get_flashinfer_qsfa_op,
     is_uniform_decode,
     qsfa_enabled,
     qsfa_fits_page_table,
+    run_flashinfer_qsfa,
     supports_glm54_sparse_decode,
     try_qsfa,
+    unpack_flashinfer_qsfa_single_rank,
 )
 from vllm_ascend.attention.indexer import AscendSFAIndexerCache
 from vllm_ascend.attention.sparse_flash_mla import (
@@ -2085,6 +2090,90 @@ class AscendSFAImpl(MLAAttentionImpl):
         result = torch_npu.npu_kv_quant_sparse_flash_attention(query, kv, kv, topk_indices, **kwargs)
         return result if isinstance(result, tuple) else (result, None, None)
 
+    def _try_flashinfer_qsfa_local(
+        self,
+        ql_nope,
+        q_pe,
+        kv_cache,
+        topk_indices,
+        attn_metadata,
+        actual_seq_lengths_query,
+        actual_seq_lengths_key,
+    ):
+        if not flashinfer_qsfa_environment_eligible(
+            self.vllm_config,
+            attn_metadata,
+            enable_sparse_sfa_turboquant=self.enable_sparse_sfa_turboquant,
+            enable_sparse_sfa_c8=self.enable_sparse_sfa_c8,
+            dcp_size=1,
+            dcp_rank=0,
+            interleave=1,
+            dcp_group=None,
+            allow_pcp=True,
+            local_topk=False,
+            kv_gather_pending=False,
+            configured_topk=None,
+            kv_lora_rank=self.kv_lora_rank,
+            qk_rope_head_dim=self.qk_rope_head_dim,
+            tile_size=self.sfa_qsfa_tile_size,
+            packed_kv_head_dim=self.sfa_qsfa_packed_kv_head_dim,
+        ):
+            return None
+        if (
+            ql_nope.ndim != 3
+            or q_pe is None
+            or q_pe.ndim != 3
+            or ql_nope.shape[:2] != q_pe.shape[:2]
+            or ql_nope.shape[-1] != 512
+            or q_pe.shape[-1] != 64
+        ):
+            return None
+        if (
+            ql_nope.dtype != torch.bfloat16
+            or q_pe.dtype != torch.bfloat16
+            or ql_nope.device.type != "npu"
+            or q_pe.device != ql_nope.device
+        ):
+            return None
+        if topk_indices is None or topk_indices.ndim not in (2, 3) or topk_indices.shape[-1] != 2048:
+            return None
+        op = get_flashinfer_qsfa_op()
+        if op is None:
+            return None
+        from vllm_ascend.ops.triton.query_gather_prep import prep_query_head_major
+
+        packed_query = prep_query_head_major(ql_nope, q_pe)
+        block_table = getattr(attn_metadata, "block_table", None)
+        if not flashinfer_qsfa_tensor_eligible(
+            ql_nope,
+            q_pe,
+            packed_query,
+            kv_cache,
+            topk_indices,
+            block_table,
+            actual_seq_lengths_key,
+            actual_seq_lengths_query,
+            attn_metadata,
+            dcp_size=1,
+        ):
+            return None
+        send = run_flashinfer_qsfa(
+            op,
+            packed_query,
+            kv_cache[0],
+            topk_indices,
+            block_table,
+            actual_seq_lengths_query,
+            actual_seq_lengths_key,
+            scale=self.scale,
+            dcp_size=1,
+            dcp_rank=0,
+            interleave=1,
+        )
+        tokens = packed_query.shape[1]
+        heads = packed_query.shape[0]
+        return unpack_flashinfer_qsfa_single_rank(send, tokens, heads)
+
     def _execute_sparse_flash_attention_process(
         self,
         ql_nope,
@@ -2127,6 +2216,18 @@ class AscendSFAImpl(MLAAttentionImpl):
                 actual_seq_lengths_key,
                 self.scale,
                 attn_metadata,
+            )
+            if output is not None:
+                return output
+        if block_table is None:
+            output = self._try_flashinfer_qsfa_local(
+                ql_nope,
+                q_pe,
+                kv_cache,
+                topk_indices,
+                attn_metadata,
+                actual_seq_lengths_query,
+                actual_seq_lengths_key,
             )
             if output is not None:
                 return output

@@ -9,6 +9,7 @@ import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
 from vllm.config import CUDAGraphMode
 
+from vllm_ascend.attention import glm54_sparse_decode
 from vllm_ascend.attention.context_parallel import sfa_cp
 from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPImpl, DCPGatherContext
 
@@ -72,15 +73,15 @@ def env(monkeypatch):
     config = SimpleNamespace(
         ascend_fusion_config=SimpleNamespace(fusion_ops_flashinfer_qsfa=True)
     )
-    monkeypatch.setattr(sfa_cp, "get_ascend_config", lambda: config)
-    monkeypatch.setattr(sfa_cp, "is_950", lambda: True)
+    monkeypatch.setattr(glm54_sparse_decode, "get_ascend_config", lambda: config)
+    monkeypatch.setattr(glm54_sparse_decode, "is_950", lambda: True)
     monkeypatch.setattr(
-        sfa_cp,
+        glm54_sparse_decode,
         "get_forward_context",
         lambda: SimpleNamespace(cudagraph_runtime_mode=CUDAGraphMode.NONE),
     )
     monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: False)
-    monkeypatch.setattr(sfa_cp, "get_pcp_group", lambda: SimpleNamespace(world_size=1))
+    monkeypatch.setattr(glm54_sparse_decode, "get_pcp_group", lambda: SimpleNamespace(world_size=1))
     return config
 
 
@@ -93,7 +94,7 @@ def test_flashinfer_qsfa_eligible(env):
 def test_flashinfer_qsfa_eligibility_rejects_each_condition(monkeypatch):
     def set_config_false():
         monkeypatch.setattr(
-            sfa_cp,
+            glm54_sparse_decode,
             "get_ascend_config",
             lambda: SimpleNamespace(
                 ascend_fusion_config=SimpleNamespace(fusion_ops_flashinfer_qsfa=False)
@@ -101,14 +102,14 @@ def test_flashinfer_qsfa_eligibility_rejects_each_condition(monkeypatch):
         )
 
     def set_not_950():
-        monkeypatch.setattr(sfa_cp, "is_950", lambda: False)
+        monkeypatch.setattr(glm54_sparse_decode, "is_950", lambda: False)
 
     def set_model_type(impl, args):
         impl.vllm_config.model_config.hf_text_config.model_type = "other"
 
     def set_graph_mode(impl, args):
         monkeypatch.setattr(
-            sfa_cp,
+            glm54_sparse_decode,
             "get_forward_context",
             lambda: SimpleNamespace(cudagraph_runtime_mode=CUDAGraphMode.FULL),
         )
@@ -117,7 +118,7 @@ def test_flashinfer_qsfa_eligibility_rejects_each_condition(monkeypatch):
         monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: True)
 
     def set_pcp_world(impl, args):
-        monkeypatch.setattr(sfa_cp, "get_pcp_group", lambda: SimpleNamespace(world_size=2))
+        monkeypatch.setattr(glm54_sparse_decode, "get_pcp_group", lambda: SimpleNamespace(world_size=2))
 
     def set_turboquant(impl, args):
         impl.enable_sparse_sfa_turboquant = True
@@ -370,15 +371,15 @@ def test_flashinfer_qsfa_eligibility_rejects_each_condition(monkeypatch):
         ascend_fusion_config=SimpleNamespace(fusion_ops_flashinfer_qsfa=True)
     )
     for name, mutate in cases:
-        monkeypatch.setattr(sfa_cp, "get_ascend_config", lambda: config)
-        monkeypatch.setattr(sfa_cp, "is_950", lambda: True)
+        monkeypatch.setattr(glm54_sparse_decode, "get_ascend_config", lambda: config)
+        monkeypatch.setattr(glm54_sparse_decode, "is_950", lambda: True)
         monkeypatch.setattr(
-            sfa_cp,
+            glm54_sparse_decode,
             "get_forward_context",
             lambda: SimpleNamespace(cudagraph_runtime_mode=CUDAGraphMode.NONE),
         )
         monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: False)
-        monkeypatch.setattr(sfa_cp, "get_pcp_group", lambda: SimpleNamespace(world_size=1))
+        monkeypatch.setattr(glm54_sparse_decode, "get_pcp_group", lambda: SimpleNamespace(world_size=1))
         with FakeTensorMode():
             impl, args = _make_case()
             mutate(impl, args)
@@ -480,13 +481,16 @@ def test_try_flashinfer_qsfa_skips_when_operator_unavailable(env, monkeypatch):
 
 def test_get_flashinfer_qsfa_op_warns_once_on_import_failure(monkeypatch):
     warning = Mock()
-    monkeypatch.setattr(sfa_cp, "_FLASHINFER_QSFA_OP", None)
-    monkeypatch.setattr(sfa_cp, "_FLASHINFER_QSFA_UNAVAILABLE", False)
-    monkeypatch.setattr(sfa_cp, "_FLASHINFER_QSFA_WARNED", False)
-    monkeypatch.setattr(sfa_cp.logger, "warning", warning)
+    monkeypatch.setattr(glm54_sparse_decode, "_FLASHINFER_QSFA_OP", None)
+    monkeypatch.setattr(glm54_sparse_decode, "_FLASHINFER_QSFA_UNAVAILABLE", False)
+    monkeypatch.setattr(glm54_sparse_decode, "_FLASHINFER_QSFA_WARNED", False)
+    monkeypatch.setattr(glm54_sparse_decode.logger, "warning", warning)
     monkeypatch.setitem(sys.modules, "flashinfer.glm_v5", None)
-    assert sfa_cp._get_flashinfer_qsfa_op() is None
-    assert sfa_cp._get_flashinfer_qsfa_op() is None
+    assert glm54_sparse_decode.get_flashinfer_qsfa_op() is None
+    assert glm54_sparse_decode.get_flashinfer_qsfa_op() is None
     warning.assert_called_once()
-    assert sfa_cp._FLASHINFER_QSFA_UNAVAILABLE is True
-    assert sfa_cp._FLASHINFER_QSFA_WARNED is True
+    assert warning.call_args.args[0] == (
+        "flashinfer.glm_v5.glm54_qsfa is unavailable; using the existing attention path: %s"
+    )
+    assert glm54_sparse_decode._FLASHINFER_QSFA_UNAVAILABLE is True
+    assert glm54_sparse_decode._FLASHINFER_QSFA_WARNED is True

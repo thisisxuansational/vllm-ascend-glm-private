@@ -4,15 +4,11 @@ from typing import Any, NamedTuple, TypeVar
 
 import torch
 from vllm.config import VllmConfig
-from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import get_dcp_group, get_pcp_group, get_tp_group
-from vllm.forward_context import get_forward_context
-from vllm.logger import logger
 from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 from vllm.v1.kv_cache_interface import AttentionSpec
 
 import vllm_ascend.ops.triton.dcp.dcp_a2a  # noqa: F401
-from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.context_parallel.common_cp import (
     DCPImplMixin,
@@ -31,6 +27,12 @@ from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
     get_sfa_pcp_global_metadata,
 )
 from vllm_ascend.attention.context_parallel.sharded_indexer import use_local_topk_output
+from vllm_ascend.attention.glm54_sparse_decode import (
+    flashinfer_qsfa_environment_eligible,
+    flashinfer_qsfa_tensor_eligible,
+    get_flashinfer_qsfa_op as _get_flashinfer_qsfa_op,
+    run_flashinfer_qsfa,
+)
 from vllm_ascend.attention.sfa_v1 import (
     AscendSFAImpl,
     AscendSFAMetadata,
@@ -44,7 +46,6 @@ from vllm_ascend.attention.utils import (
     is_dcp_enabled,
     split_decodes_and_prefills,
 )
-from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.utils import (
@@ -88,32 +89,6 @@ M = TypeVar("M", bound=AscendSFAMetadata)
 def sfa_softmax_lse(softmax_max: torch.Tensor, softmax_sum: torch.Tensor) -> torch.Tensor:
     lse = softmax_max.float() + softmax_sum.float().log()
     return lse.masked_fill(softmax_sum <= 0, -torch.inf).transpose(0, 1).flatten(1).unsqueeze(-1)
-
-
-_FLASHINFER_QSFA_OP = None
-_FLASHINFER_QSFA_UNAVAILABLE = False
-_FLASHINFER_QSFA_WARNED = False
-
-
-def _get_flashinfer_qsfa_op():
-    global _FLASHINFER_QSFA_OP, _FLASHINFER_QSFA_UNAVAILABLE, _FLASHINFER_QSFA_WARNED
-    if _FLASHINFER_QSFA_UNAVAILABLE:
-        return None
-    if _FLASHINFER_QSFA_OP is not None:
-        return _FLASHINFER_QSFA_OP
-    try:
-        from flashinfer.glm_v5 import glm54_qsfa
-    except Exception as exc:
-        _FLASHINFER_QSFA_UNAVAILABLE = True
-        if not _FLASHINFER_QSFA_WARNED:
-            _FLASHINFER_QSFA_WARNED = True
-            logger.warning(
-                "flashinfer.glm_v5.glm54_qsfa is unavailable; using the existing DCP attention path: %s",
-                exc,
-            )
-        return None
-    _FLASHINFER_QSFA_OP = glm54_qsfa
-    return glm54_qsfa
 
 
 # SFA DCP replicated-indexer layout:
@@ -947,101 +922,37 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         dcp_context,
         actual_seq_lengths_query,
     ) -> bool:
-        if not get_ascend_config().ascend_fusion_config.fusion_ops_flashinfer_qsfa:
-            return False
-        if not is_950():
-            return False
-        vllm_config = getattr(self, "vllm_config", None)
-        model_config = getattr(vllm_config, "model_config", None)
-        hf_text_config = getattr(model_config, "hf_text_config", None)
-        if getattr(hf_text_config, "model_type", None) != "glm_loop_text":
-            return False
-        if (
-            get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.NONE
-            or torch.npu.is_current_stream_capturing()
+        if not flashinfer_qsfa_environment_eligible(
+            getattr(self, "vllm_config", None),
+            attn_metadata,
+            enable_sparse_sfa_turboquant=self.enable_sparse_sfa_turboquant,
+            enable_sparse_sfa_c8=self.enable_sparse_sfa_c8,
+            dcp_size=self.dcp_size,
+            dcp_rank=self.dcp_rank,
+            interleave=self._dcp_interleave_size,
+            dcp_group=self.dcp_group,
+            allow_pcp=False,
+            local_topk=self._local_topk,
+            kv_gather_pending=dcp_context.kv_gather_block_ids is not None,
+            configured_topk=self._dcp_index_topk,
+            kv_lora_rank=self.kv_lora_rank,
+            qk_rope_head_dim=self.qk_rope_head_dim,
+            tile_size=self.sfa_qsfa_tile_size,
+            packed_kv_head_dim=self.sfa_qsfa_packed_kv_head_dim,
         ):
             return False
-        if self.enable_sparse_sfa_turboquant or not self.enable_sparse_sfa_c8:
-            return False
-        if get_pcp_group().world_size != 1:
-            return False
-        if not (1 <= self.dcp_size <= 8) or self.dcp_group is None:
-            return False
-        if self._local_topk or dcp_context.kv_gather_block_ids is not None:
-            return False
-        if self.kv_lora_rank != 512 or self.qk_rope_head_dim != 64:
-            return False
-        if self.sfa_qsfa_tile_size != 128 or self.sfa_qsfa_packed_kv_head_dim != 656:
-            return False
-        if self._dcp_index_topk != 2048:
-            return False
-        if ql_nope.dtype != torch.bfloat16 or q_pe is None or q_pe.dtype != torch.bfloat16:
-            return False
-        if ql_nope.device.type != "npu":
-            return False
-        if ql_nope.ndim != 3 or q_pe.ndim != 3 or ql_nope.shape[:2] != q_pe.shape[:2]:
-            return False
-        if ql_nope.shape[-1] != 512 or q_pe.shape[-1] != 64:
-            return False
-        if gather_context is None or gather_context.gathered is None:
-            return False
-        packed_query = gather_context.gathered
-        if packed_query.dtype != torch.bfloat16:
-            return False
-        if packed_query.ndim != 3 or packed_query.shape[2] != 576 or not packed_query.is_contiguous():
-            return False
-        heads, tokens, _ = packed_query.shape
-        if heads not in (8, 16, 32, 64, 128, 256, 512) or not (1 <= tokens <= 1024):
-            return False
-        if heads % self.dcp_size:
-            return False
-        if q_pe.device != ql_nope.device or packed_query.device != ql_nope.device:
-            return False
-        if (
-            getattr(attn_metadata, "num_actual_tokens", -1)
-            != getattr(attn_metadata, "num_input_tokens", -2)
-            or tokens != ql_nope.shape[0]
-        ):
-            return False
-        if getattr(attn_metadata, "block_size", 0) != 128:
-            return False
-        if kv_cache is None or len(kv_cache) == 0:
-            return False
-        kv = kv_cache[0]
-        if kv.device != ql_nope.device or kv.dtype != torch.float8_e4m3fn:
-            return False
-        if kv.ndim != 4 or tuple(kv.shape[1:]) != (128, 1, 656) or not kv.is_contiguous():
-            return False
-        if topk_indices.device != ql_nope.device:
-            return False
-        if topk_indices.dtype != torch.int32 or not topk_indices.is_contiguous():
-            return False
-        if tuple(topk_indices.shape) not in ((tokens, 2048), (tokens, 1, 2048)):
-            return False
-        block_table = dcp_context.block_table
-        if block_table is None or block_table.dtype not in (torch.int32, torch.uint16):
-            return False
-        if block_table.ndim != 2 or not block_table.is_contiguous() or block_table.device != ql_nope.device:
-            return False
-        batch = block_table.shape[0]
-        if batch <= 0:
-            return False
-        kv_lengths = dcp_context.seq_lens
-        if kv_lengths is None or kv_lengths.dtype != torch.int32 or kv_lengths.ndim != 1:
-            return False
-        if kv_lengths.device != ql_nope.device:
-            return False
-        if kv_lengths.numel() != batch or not kv_lengths.is_contiguous():
-            return False
-        if actual_seq_lengths_query is None or actual_seq_lengths_query.dtype != torch.int32:
-            return False
-        if actual_seq_lengths_query.device != ql_nope.device:
-            return False
-        if actual_seq_lengths_query.ndim != 1 or actual_seq_lengths_query.numel() not in (batch, batch + 1):
-            return False
-        if not actual_seq_lengths_query.is_contiguous():
-            return False
-        return True
+        return flashinfer_qsfa_tensor_eligible(
+            ql_nope,
+            q_pe,
+            gather_context.gathered if gather_context is not None else None,
+            kv_cache,
+            topk_indices,
+            dcp_context.block_table,
+            dcp_context.seq_lens,
+            actual_seq_lengths_query,
+            attn_metadata,
+            dcp_size=self.dcp_size,
+        )
 
     def _try_flashinfer_qsfa(
         self,
@@ -1075,20 +986,18 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         packed_query = gather_context.gathered
         tokens = packed_query.shape[1]
         local_heads = packed_query.shape[0] // self.dcp_size
-        send = op(
+        send = run_flashinfer_qsfa(
+            op,
             packed_query,
             kv_cache[0],
             topk_indices,
             dcp_context.block_table,
             actual_seq_lengths_query,
             dcp_context.seq_lens,
-            scale_value=self.scale,
+            scale=self.scale,
             dcp_size=self.dcp_size,
             dcp_rank=self.dcp_rank,
             interleave=self._dcp_interleave_size,
-            cumulative_q=True,
-            cumulative_kv=False,
-            backend="catlass_dsl",
         )
         merged = torch.ops.vllm.dcp_a2a_packed_fused(
             send,
