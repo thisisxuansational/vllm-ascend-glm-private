@@ -2144,9 +2144,11 @@ class AscendSFAImpl(MLAAttentionImpl):
         if op is None:
             return None
         block_table = getattr(attn_metadata, "block_table", None)
-        query_lengths = getattr(attn_metadata, "query_start_loc", None)
-        if query_lengths is None:
-            query_lengths = actual_seq_lengths_query
+        # Split-q takes the B+1 cumulative offsets; the public packed op
+        # keeps its existing B-length query-lengths contract.
+        split_query_lengths = getattr(attn_metadata, "query_start_loc", None)
+        if split_query_lengths is None:
+            split_query_lengths = actual_seq_lengths_query
         split_op = get_flashinfer_qsfa_split_op()
         if split_op is not None and flashinfer_qsfa_split_tensor_eligible(
             ql_nope,
@@ -2155,7 +2157,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             topk_indices,
             block_table,
             actual_seq_lengths_key,
-            query_lengths,
+            split_query_lengths,
         ):
             send = run_flashinfer_qsfa_split(
                 split_op,
@@ -2164,7 +2166,7 @@ class AscendSFAImpl(MLAAttentionImpl):
                 kv_cache[0],
                 topk_indices,
                 block_table,
-                query_lengths,
+                split_query_lengths,
                 actual_seq_lengths_key,
                 scale=self.scale,
             )
@@ -2181,7 +2183,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             topk_indices,
             block_table,
             actual_seq_lengths_key,
-            query_lengths,
+            actual_seq_lengths_query,
             attn_metadata,
             dcp_size=1,
         ):
@@ -2192,7 +2194,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             kv_cache[0],
             topk_indices,
             block_table,
-            query_lengths,
+            actual_seq_lengths_query,
             actual_seq_lengths_key,
             scale=self.scale,
             dcp_size=1,

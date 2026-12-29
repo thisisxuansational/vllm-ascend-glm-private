@@ -44,6 +44,7 @@ def _make_case(tokens=4, heads=8):
             block_size=128,
             num_prefills=0,
             pcp_has_global_prefill=False,
+            query_start_loc=_tensor((2,), torch.int32),
         ),
         "actual_seq_lengths_query": _tensor((1,), torch.int32),
         "actual_seq_lengths_key": _tensor((1,), torch.int32),
@@ -218,7 +219,6 @@ def test_try_flashinfer_qsfa_local_rejects_before_prep(env, monkeypatch, case):
 def test_try_flashinfer_qsfa_local_uses_split_q_path(env, monkeypatch):
     with FakeTensorMode():
         impl, args = _make_case(heads=64)
-        args["attn_metadata"].query_start_loc = _tensor((2,), torch.int32)
         send = _tensor((1, 4 * (64 * 256 + 64)), torch.int32)
         split_op = Mock(return_value=send)
         op = Mock(side_effect=AssertionError("packed fallback must not run"))
