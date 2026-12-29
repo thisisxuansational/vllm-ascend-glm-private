@@ -130,12 +130,14 @@ def _make_li_prolog_backend(monkeypatch) -> AscendSFAIndexerBackend:
         ascend_fusion_config=AscendFusionConfig(fusion_ops_flashinfer_lightning_indexer_prolog_dcp=True)
     )
     monkeypatch.setattr(indexer_module, "get_ascend_config", lambda: config)
-    monkeypatch.setattr(
-        AscendSFAIndexerBackend,
-        "_li_prolog_eager",
-        staticmethod(lambda: True),
-    )
+    monkeypatch.setattr(AscendSFAIndexerBackend, "_li_prolog_capturing", staticmethod(lambda: False))
     backend = AscendSFAIndexerBackend.__new__(AscendSFAIndexerBackend)
+    torch.nn.Module.__init__(backend)
+    backend._li_prolog_graph_enabled = False
+    backend._li_prolog_graph_capable = False
+    backend._li_prolog_capture_sizes = frozenset()
+    backend._li_prolog_buffers = {}
+    backend._li_prolog_buffer_slots = torch.nn.ModuleList()
     backend._sharded_dcp = False
     backend.enable_sparse_li_c8 = True
     backend.enable_sparse_li_c4 = False
@@ -165,12 +167,12 @@ def _make_li_prolog_backend(monkeypatch) -> AscendSFAIndexerBackend:
     return backend
 
 
-def _make_li_prolog_inputs():
-    hidden = torch.empty(4, 6144, dtype=torch.bfloat16)
-    q_c = torch.empty(4, 2048, dtype=torch.bfloat16)
-    cos = torch.empty(4, 1, 1, 64, dtype=torch.bfloat16)
-    sin = torch.empty(4, 1, 1, 64, dtype=torch.bfloat16)
-    metadata = SimpleNamespace(num_actual_tokens=4)
+def _make_li_prolog_inputs(rows: int = 4):
+    hidden = torch.empty(rows, 6144, dtype=torch.bfloat16)
+    q_c = torch.empty(rows, 2048, dtype=torch.bfloat16)
+    cos = torch.empty(rows, 1, 1, 64, dtype=torch.bfloat16)
+    sin = torch.empty(rows, 1, 1, 64, dtype=torch.bfloat16)
+    metadata = SimpleNamespace(num_actual_tokens=rows)
     return hidden, q_c, cos, sin, metadata
 
 
@@ -223,6 +225,191 @@ def test_flashinfer_li_prolog_bridges_operator_outputs(monkeypatch):
     assert actual_q_shape == (4, 32, 128)
     assert actual_weights is weights
     assert op.call_args.kwargs == {"norm_eps": 1e-6, "is_neox_style": False}
+
+
+def test_flashinfer_li_prolog_graph_eligibility_checks_shape_and_capture_sizes(monkeypatch):
+    backend = _make_li_prolog_backend(monkeypatch)
+    backend._li_prolog_graph_enabled = True
+    backend._li_prolog_graph_capable = True
+    backend._li_prolog_capture_sizes = frozenset({48, 1024, 1025, 4096, 4100})
+
+    def fp8_inputs(rows: int):
+        hidden, _, cos, sin, metadata = _make_li_prolog_inputs(rows)
+        q_c = (
+            torch.empty(rows, 2048, dtype=torch.float8_e4m3fn),
+            torch.empty(rows, 32, 2, dtype=torch.uint8),
+        )
+        return hidden, q_c, cos, sin, metadata
+
+    for rows in (48, 1024, 1025, 4096, 4100):
+        hidden, q_c, cos, sin, metadata = _make_li_prolog_inputs(rows)
+        expected = rows <= 1024
+        assert backend._can_use_flashinfer_li_prolog(hidden, q_c, hidden, cos, sin, metadata, True) is expected
+
+    for rows, expected in ((48, False), (1025, False), (4096, True), (4100, False)):
+        hidden, q_c, cos, sin, metadata = fp8_inputs(rows)
+        assert backend._can_use_flashinfer_li_prolog(hidden, q_c, hidden, cos, sin, metadata, True) is expected
+
+    hidden, q_c, cos, sin, metadata = _make_li_prolog_inputs(256)
+    assert backend._can_use_flashinfer_li_prolog(hidden, q_c, hidden, cos, sin, metadata, True)
+    hidden, q_c, cos, sin, metadata = _make_li_prolog_inputs(1025)
+    backend._li_prolog_capture_sizes = frozenset({256})
+    assert backend._can_use_flashinfer_li_prolog(hidden, q_c, hidden, cos, sin, metadata, True)
+    backend._li_prolog_capture_sizes = frozenset({1025})
+    assert not backend._can_use_flashinfer_li_prolog(hidden, q_c, hidden, cos, sin, metadata, True)
+    monkeypatch.setattr(AscendSFAIndexerBackend, "_li_prolog_capturing", staticmethod(lambda: True))
+    hidden, q_c, cos, sin, metadata = _make_li_prolog_inputs(256)
+    assert backend._can_use_flashinfer_li_prolog(hidden, q_c, hidden, cos, sin, metadata, True)
+
+
+def test_flashinfer_li_prolog_graph_path_reuses_static_buffers_and_explicit_outputs(monkeypatch):
+    backend = _make_li_prolog_backend(monkeypatch)
+    backend._li_prolog_graph_enabled = True
+    backend._li_prolog_graph_capable = True
+    backend._li_prolog_capture_sizes = frozenset({4})
+    hidden, q_c, cos, sin, metadata = _make_li_prolog_inputs()
+    calls = []
+
+    def fake_op(*args, **kwargs):
+        calls.append((args, kwargs))
+        return kwargs["out"]
+
+    monkeypatch.setattr(indexer_module, "_get_flashinfer_li_prolog_op", lambda: fake_op)
+    first = backend._try_flashinfer_li_prolog(hidden, q_c, hidden, cos, sin, metadata, True)
+    assert first is not None
+    first_args, first_kwargs = calls[0]
+    first_out = first_kwargs["out"]
+    assert len(first_out) == 5
+    assert first_args[0] is not hidden
+    assert first_args[7] is not q_c
+    assert first_args[5] is not cos
+    assert first_args[6] is not sin
+    assert first_args[8] is None
+    assert first_args[0].shape == hidden.shape and first_args[0].dtype == hidden.dtype
+    assert first_args[7].shape == q_c.shape and first_args[7].dtype == q_c.dtype
+    assert first_args[5].shape == cos.shape and first_args[5].dtype == cos.dtype
+
+    hidden2 = torch.ones_like(hidden)
+    q_c2 = torch.ones_like(q_c)
+    cos2 = torch.ones_like(cos)
+    sin2 = torch.ones_like(sin)
+    second = backend._try_flashinfer_li_prolog(hidden2, q_c2, hidden2, cos2, sin2, metadata, True)
+    assert second is not None
+    second_args, second_kwargs = calls[1]
+    assert second_kwargs["out"] is first_out
+    for old, new in zip(first_args[:9], second_args[:9]):
+        if old is not None:
+            assert new is old
+    assert torch.equal(second_args[0], hidden2)
+    assert torch.equal(second_args[7], q_c2)
+    assert torch.equal(second_args[5], cos2)
+    assert torch.equal(second_args[6], sin2)
+    assert second[0].shape == (4, 128)
+    assert second[1].shape == (4, 1)
+    assert second[2][0] is first_out[3]
+    assert second[2][1] is first_out[4]
+    assert second[3] is first_out[0]
+
+
+def test_flashinfer_li_prolog_capture_without_warmup_buffer_falls_back(monkeypatch):
+    backend = _make_li_prolog_backend(monkeypatch)
+    backend._li_prolog_graph_enabled = False
+    backend._li_prolog_graph_capable = True
+    monkeypatch.setattr(AscendSFAIndexerBackend, "_li_prolog_capturing", staticmethod(lambda: True))
+    hidden, q_c, cos, sin, metadata = _make_li_prolog_inputs()
+    op = Mock()
+    monkeypatch.setattr(indexer_module, "_get_flashinfer_li_prolog_op", lambda: op)
+    assert backend._try_flashinfer_li_prolog(hidden, q_c, hidden, cos, sin, metadata, True) is None
+    op.assert_not_called()
+
+
+def test_flashinfer_li_prolog_graph_capability_gates_capture(monkeypatch):
+    backend = _make_li_prolog_backend(monkeypatch)
+    backend._li_prolog_graph_enabled = True
+    backend._li_prolog_graph_capable = False
+    backend._li_prolog_capture_sizes = frozenset({4})
+    monkeypatch.setattr(AscendSFAIndexerBackend, "_li_prolog_capturing", staticmethod(lambda: True))
+    hidden, q_c, cos, sin, metadata = _make_li_prolog_inputs()
+    op = Mock()
+    monkeypatch.setattr(indexer_module, "_get_flashinfer_li_prolog_op", lambda: op)
+    assert not backend._can_use_flashinfer_li_prolog(hidden, q_c, hidden, cos, sin, metadata, True)
+    assert backend._try_flashinfer_li_prolog(hidden, q_c, hidden, cos, sin, metadata, True) is None
+    op.assert_not_called()
+
+
+def test_flashinfer_li_prolog_graph_rejects_foreign_outputs(monkeypatch):
+    backend = _make_li_prolog_backend(monkeypatch)
+    backend._li_prolog_graph_enabled = True
+    backend._li_prolog_graph_capable = True
+    backend._li_prolog_capture_sizes = frozenset({4})
+    hidden, q_c, cos, sin, metadata = _make_li_prolog_inputs()
+    fresh_outputs = (
+        torch.empty((4, 32), dtype=torch.float32),
+        torch.empty((4, 1, 1, 128), dtype=torch.float8_e4m3fn),
+        torch.empty((4, 1, 1, 1), dtype=torch.float32),
+        torch.empty((4, 32, 128), dtype=torch.float8_e4m3fn),
+        torch.empty((4, 32), dtype=torch.float32),
+    )
+    op = Mock(return_value=fresh_outputs)
+    monkeypatch.setattr(indexer_module, "_get_flashinfer_li_prolog_op", lambda: op)
+    assert backend._try_flashinfer_li_prolog(hidden, q_c, hidden, cos, sin, metadata, True) is None
+    assert "out" in op.call_args.kwargs
+
+
+def test_flashinfer_li_prolog_capture_reuses_warmed_buffers(monkeypatch):
+    backend = _make_li_prolog_backend(monkeypatch)
+    backend._li_prolog_graph_enabled = True
+    backend._li_prolog_graph_capable = True
+    backend._li_prolog_capture_sizes = frozenset({4})
+    hidden, q_c, cos, sin, metadata = _make_li_prolog_inputs()
+    calls = []
+
+    def fake_op(*args, **kwargs):
+        calls.append((args, kwargs))
+        return kwargs["out"]
+
+    monkeypatch.setattr(indexer_module, "_get_flashinfer_li_prolog_op", lambda: fake_op)
+    assert backend._try_flashinfer_li_prolog(hidden, q_c, hidden, cos, sin, metadata, True) is not None
+    monkeypatch.setattr(AscendSFAIndexerBackend, "_li_prolog_capturing", staticmethod(lambda: True))
+    assert backend._try_flashinfer_li_prolog(hidden, q_c, hidden, cos, sin, metadata, True) is not None
+    assert len(calls) == 2
+    assert calls[1][1]["out"] is calls[0][1]["out"]
+    assert calls[1][0][0] is calls[0][0][0]
+
+
+def test_flashinfer_li_prolog_graph_reuses_fp8_scale_buffer(monkeypatch):
+    backend = _make_li_prolog_backend(monkeypatch)
+    backend._li_prolog_graph_enabled = True
+    backend._li_prolog_graph_capable = True
+    backend._li_prolog_capture_sizes = frozenset({4096})
+    hidden, _, cos, sin, metadata = _make_li_prolog_inputs(4096)
+    q_c_tensor = torch.empty(4096, 2048, dtype=torch.float8_e4m3fn)
+    q_c_scale = torch.ones(4096, 32, 2, dtype=torch.uint8)
+    calls = []
+
+    def fake_op(*args, **kwargs):
+        calls.append((args, kwargs))
+        return kwargs["out"]
+
+    monkeypatch.setattr(indexer_module, "_get_flashinfer_li_prolog_op", lambda: fake_op)
+    first = backend._try_flashinfer_li_prolog(
+        hidden, (q_c_tensor, q_c_scale), hidden, cos, sin, metadata, True
+    )
+    assert first is not None
+    first_args, first_kwargs = calls[0]
+    assert first_args[7] is not q_c_tensor
+    assert first_args[8] is not q_c_scale
+    assert first_args[8].shape == q_c_scale.shape and first_args[8].dtype == q_c_scale.dtype
+    q_c_scale2 = torch.zeros_like(q_c_scale)
+    second = backend._try_flashinfer_li_prolog(
+        hidden, (q_c_tensor, q_c_scale2), hidden, cos, sin, metadata, True
+    )
+    assert second is not None
+    second_args, second_kwargs = calls[1]
+    assert second_args[7] is first_args[7]
+    assert second_args[8] is first_args[8]
+    assert second_kwargs["out"] is first_kwargs["out"]
+    assert torch.equal(second_args[8], q_c_scale2)
 
 
 def test_flashinfer_li_prolog_k_norm_cache_uses_fp32_buffers():

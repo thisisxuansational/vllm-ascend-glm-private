@@ -2,6 +2,7 @@ from collections.abc import Callable, Hashable
 from contextlib import contextmanager
 from dataclasses import dataclass, fields, replace
 from importlib.util import find_spec
+import os
 from typing import Any
 
 import numpy as np
@@ -102,6 +103,69 @@ _LI_PROLOG_E8M0_OR_BYTE_DTYPES = {
         if dtype is not None
     ),
 }
+
+
+_FLASHINFER_LI_PROLOG_KERNEL_ID = "catlass_dsl/glm_v5/lightning_indexer_prolog_dcp/Ascend950"
+_LI_PROLOG_SHARED_ROPE_BUFFERS: dict[tuple[Any, ...], tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _li_prolog_shared_rope_buffers(
+    rows: int,
+    device: torch.device,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    key = (rows, device.index, cos.dtype, tuple(cos.shape), sin.dtype, tuple(sin.shape))
+    buffers = _LI_PROLOG_SHARED_ROPE_BUFFERS.get(key)
+    if buffers is None:
+        buffers = (
+            torch.empty(tuple(cos.shape), dtype=cos.dtype, device=device),
+            torch.empty(tuple(sin.shape), dtype=sin.dtype, device=device),
+        )
+        _LI_PROLOG_SHARED_ROPE_BUFFERS[key] = buffers
+    return buffers
+
+
+def _flashinfer_li_prolog_graph_capable() -> bool:
+    if os.environ.get("FLASHINFER_LI_PROLOG_GRAPH_VALIDATE") == "1":
+        return True
+    try:
+        from flashinfer.catlass_dsl.models.glm_v5.lightning_indexer_prolog_dcp import implementation
+        from flashinfer.runtime import GraphCapability, get_global_registry
+
+        if not getattr(implementation, "_GRAPH_VALIDATED", False):
+            return False
+        capability, _ = get_global_registry().graph_requirements(_FLASHINFER_LI_PROLOG_KERNEL_ID)
+        return capability is GraphCapability.CAPTURE_SAFE
+    except Exception:
+        return False
+
+
+class _LiPrologBuffers(nn.Module):
+    def __init__(
+        self,
+        x: torch.Tensor,
+        q_c: torch.Tensor,
+        q_c_scale: torch.Tensor | None,
+        rope_cos: torch.Tensor,
+        rope_sin: torch.Tensor,
+        outputs: tuple[torch.Tensor, ...],
+    ) -> None:
+        super().__init__()
+        self.register_buffer("x", x, persistent=False)
+        self.register_buffer("q_c", q_c, persistent=False)
+        self.register_buffer("q_c_scale", q_c_scale, persistent=False)
+        self.register_buffer("rope_cos", rope_cos, persistent=False)
+        self.register_buffer("rope_sin", rope_sin, persistent=False)
+        self.register_buffer("weights", outputs[0], persistent=False)
+        self.register_buffer("k_li", outputs[1], persistent=False)
+        self.register_buffer("k_li_scale", outputs[2], persistent=False)
+        self.register_buffer("q_li", outputs[3], persistent=False)
+        self.register_buffer("q_li_scale", outputs[4], persistent=False)
+
+    @property
+    def outputs(self) -> tuple[torch.Tensor, ...]:
+        return (self.weights, self.k_li, self.k_li_scale, self.q_li, self.q_li_scale)
 
 
 def _get_flashinfer_li_prolog_op():
@@ -480,6 +544,23 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
 
         vllm_config = get_current_vllm_config()
         model_config = vllm_config.model_config
+        compilation_config = vllm_config.compilation_config
+        self._li_prolog_graph_enabled = (
+            getattr(compilation_config, "cudagraph_mode", CUDAGraphMode.NONE) != CUDAGraphMode.NONE
+            and not getattr(model_config, "enforce_eager", False)
+        )
+        capture_sizes = getattr(compilation_config, "cudagraph_capture_sizes", None) or ()
+        speculative_config = getattr(vllm_config, "speculative_config", None)
+        decode_query_len = 1 + (getattr(speculative_config, "num_speculative_tokens", None) or 0)
+        expanded_sizes = set()
+        for size in capture_sizes:
+            size = int(size)
+            expanded_sizes.add(size)
+            expanded_sizes.add((size + decode_query_len - 1) // decode_query_len * decode_query_len)
+        self._li_prolog_capture_sizes = frozenset(expanded_sizes)
+        self._li_prolog_graph_capable = _flashinfer_li_prolog_graph_capable()
+        self._li_prolog_buffers: dict[tuple[Any, ...], _LiPrologBuffers] = {}
+        self._li_prolog_buffer_slots = nn.ModuleList()
         text_config = getattr(model_config, "hf_text_config", None)
         quantization_prefix = indexer_checkpoint_prefix(self.k_cache.prefix, text_config)
 
@@ -643,6 +724,8 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             self.k_hadamard = hadamard / (128**0.5)
         if get_ascend_config().ascend_fusion_config.fusion_ops_flashinfer_lightning_indexer_prolog_dcp:
             self._cache_li_prolog_k_norm_weights()
+            self._li_prolog_buffers.clear()
+            self._li_prolog_buffer_slots = nn.ModuleList()
         if (
             type(self) is AscendSFAIndexerBackend
             and self._is_kimi_k31
@@ -1103,44 +1186,55 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         return False
 
     @staticmethod
-    def _li_prolog_eager() -> bool:
+    def _li_prolog_capturing() -> bool:
         try:
-            forward_context = get_forward_context()
-        except Exception:
-            return False
-        if getattr(forward_context, "cudagraph_runtime_mode", None) != CUDAGraphMode.NONE:
-            return False
-        try:
-            return not torch.npu.is_current_stream_capturing()
+            return bool(torch.npu.is_current_stream_capturing())
         except Exception:
             return False
 
+    def _li_prolog_graph_path(self, rows: int) -> bool:
+        if not getattr(self, "_li_prolog_graph_capable", False):
+            return False
+        if self._li_prolog_capturing():
+            return True
+        if not getattr(self, "_li_prolog_graph_enabled", False):
+            return False
+        sizes = getattr(self, "_li_prolog_capture_sizes", frozenset())
+        return rows in sizes
+
     @staticmethod
-    def _li_prolog_outputs_ok(outputs: Any, rows: int, device: torch.device) -> bool:
+    def _li_prolog_graph_shape_ok(rows: int, q_c_is_fp8: bool) -> bool:
+        if rows <= 0:
+            return False
+        if not q_c_is_fp8:
+            return rows <= 1024
+        return rows >= 4096 and rows % 16 == 0
+
+    @staticmethod
+    def _li_prolog_tensor_ok(
+        value: Any,
+        shape: tuple[int, ...],
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> bool:
+        return (
+            isinstance(value, torch.Tensor)
+            and tuple(value.shape) == shape
+            and value.dtype == dtype
+            and value.device == device
+        )
+
+    @classmethod
+    def _li_prolog_outputs_ok(cls, outputs: Any, rows: int, device: torch.device) -> bool:
         if not isinstance(outputs, (tuple, list)) or len(outputs) != 5:
             return False
         weights, k_li, k_li_scale, q_li, q_li_scale = outputs
         return (
-            isinstance(weights, torch.Tensor)
-            and tuple(weights.shape) == (rows, 32)
-            and weights.dtype == torch.float32
-            and weights.device == device
-            and isinstance(k_li, torch.Tensor)
-            and tuple(k_li.shape) == (rows, 1, 1, 128)
-            and k_li.dtype == torch.float8_e4m3fn
-            and k_li.device == device
-            and isinstance(k_li_scale, torch.Tensor)
-            and tuple(k_li_scale.shape) == (rows, 1, 1, 1)
-            and k_li_scale.dtype == torch.float32
-            and k_li_scale.device == device
-            and isinstance(q_li, torch.Tensor)
-            and tuple(q_li.shape) == (rows, 32, 128)
-            and q_li.dtype == torch.float8_e4m3fn
-            and q_li.device == device
-            and isinstance(q_li_scale, torch.Tensor)
-            and tuple(q_li_scale.shape) == (rows, 32)
-            and q_li_scale.dtype == torch.float32
-            and q_li_scale.device == device
+            cls._li_prolog_tensor_ok(weights, (rows, 32), torch.float32, device)
+            and cls._li_prolog_tensor_ok(k_li, (rows, 1, 1, 128), torch.float8_e4m3fn, device)
+            and cls._li_prolog_tensor_ok(k_li_scale, (rows, 1, 1, 1), torch.float32, device)
+            and cls._li_prolog_tensor_ok(q_li, (rows, 32, 128), torch.float8_e4m3fn, device)
+            and cls._li_prolog_tensor_ok(q_li_scale, (rows, 32), torch.float32, device)
         )
 
     def _can_use_flashinfer_li_prolog(
@@ -1182,7 +1276,9 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         if hidden_size != 6144 or rows <= 0 or rows > 262144:
             return False
         device = hidden_states.device
-        if not self._li_prolog_eager():
+        if self._li_prolog_capturing() and not getattr(self, "_li_prolog_graph_capable", False):
+            return False
+        if self._li_prolog_graph_path(rows) and not self._li_prolog_graph_shape_ok(rows, isinstance(q_c, tuple)):
             return False
         if not self._li_prolog_rope_ok(cos, rows, device) or not self._li_prolog_rope_ok(sin, rows, device):
             return False
@@ -1249,6 +1345,61 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 return False
         return True
 
+    def _get_li_prolog_buffers(
+        self,
+        rows: int,
+        device: torch.device,
+        x: torch.Tensor,
+        q_c: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+    ) -> _LiPrologBuffers | None:
+        q_c_tensor, q_c_scale = q_c if isinstance(q_c, tuple) else (q_c, None)
+        key = (
+            rows,
+            device.index,
+            x.dtype,
+            q_c_tensor.dtype,
+            None if q_c_scale is None else (q_c_scale.dtype, tuple(q_c_scale.shape)),
+            (cos.dtype, tuple(cos.shape)),
+            (sin.dtype, tuple(sin.shape)),
+        )
+        buffers = getattr(self, "_li_prolog_buffers", None)
+        if buffers is None:
+            buffers = self._li_prolog_buffers = {}
+        cached = buffers.get(key)
+        if cached is not None:
+            return cached
+        if self._li_prolog_capturing():
+            return None
+        slots = getattr(self, "_li_prolog_buffer_slots", None)
+        if slots is None:
+            slots = nn.ModuleList()
+            self._li_prolog_buffer_slots = slots
+        outputs = (
+            torch.empty((rows, 32), dtype=torch.float32, device=device),
+            torch.empty((rows, 1, 1, 128), dtype=torch.float8_e4m3fn, device=device),
+            torch.empty((rows, 1, 1, 1), dtype=torch.float32, device=device),
+            torch.empty((rows, 32, 128), dtype=torch.float8_e4m3fn, device=device),
+            torch.empty((rows, 32), dtype=torch.float32, device=device),
+        )
+        rope_cos, rope_sin = _li_prolog_shared_rope_buffers(rows, device, cos, sin)
+        cached = _LiPrologBuffers(
+            x=torch.empty(tuple(x.shape), dtype=x.dtype, device=device),
+            q_c=torch.empty(tuple(q_c_tensor.shape), dtype=q_c_tensor.dtype, device=device),
+            q_c_scale=(
+                None
+                if q_c_scale is None
+                else torch.empty(tuple(q_c_scale.shape), dtype=q_c_scale.dtype, device=device)
+            ),
+            rope_cos=rope_cos,
+            rope_sin=rope_sin,
+            outputs=outputs,
+        )
+        slots.append(cached)
+        buffers[key] = cached
+        return cached
+
     def _try_flashinfer_li_prolog(
         self,
         hidden_states: torch.Tensor,
@@ -1267,35 +1418,63 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         if op is None:
             return None
         rows = hidden_states.shape[0]
-        x = hidden_states if hidden_states.is_contiguous() else hidden_states.contiguous()
-        if isinstance(q_c, tuple):
-            q_c_tensor, q_c_scale = q_c
-            q_c_in = q_c_tensor if q_c_tensor.is_contiguous() else q_c_tensor.contiguous()
+        graph_path = self._li_prolog_graph_path(rows)
+        if graph_path:
+            buffers = self._get_li_prolog_buffers(rows, hidden_states.device, hidden_states, q_c, cos, sin)
+            if buffers is None:
+                return None
+            buffers.x.copy_(hidden_states)
+            if isinstance(q_c, tuple):
+                buffers.q_c.copy_(q_c[0])
+                if buffers.q_c_scale is not None:
+                    buffers.q_c_scale.copy_(q_c[1])
+                q_c_in, q_c_scale_in = buffers.q_c, buffers.q_c_scale
+            else:
+                buffers.q_c.copy_(q_c)
+                q_c_in, q_c_scale_in = buffers.q_c, None
+            buffers.rope_cos.copy_(cos)
+            buffers.rope_sin.copy_(sin)
+            x_in, cos_in, sin_in = buffers.x, buffers.rope_cos, buffers.rope_sin
+            out_buffers = buffers.outputs
         else:
-            q_c_in, q_c_scale = q_c, None
+            x_in = hidden_states if hidden_states.is_contiguous() else hidden_states.contiguous()
+            if isinstance(q_c, tuple):
+                q_c_tensor, q_c_scale_in = q_c
+                q_c_in = q_c_tensor if q_c_tensor.is_contiguous() else q_c_tensor.contiguous()
+            else:
+                q_c_in, q_c_scale_in = q_c, None
+            cos_in, sin_in = cos, sin
+            out_buffers = None
         try:
             norm_eps = float(getattr(self.k_norm, "eps", getattr(self.k_norm, "variance_epsilon", 1e-6)))
+            kwargs = {"norm_eps": norm_eps, "is_neox_style": self.is_rope_neox_style}
+            if out_buffers is not None:
+                kwargs["out"] = out_buffers
             outputs = op(
-                x,
+                x_in,
                 self.wk_weights_proj.weight,
                 self._li_prolog_k_norm_weight,
                 self._li_prolog_k_norm_bias,
                 self.q_hadamard,
-                cos,
-                sin,
+                cos_in,
+                sin_in,
                 q_c_in,
-                q_c_scale,
+                q_c_scale_in,
                 self.wq_b.weight,
                 self.wq_b.weight_scale,
-                norm_eps=norm_eps,
-                is_neox_style=self.is_rope_neox_style,
+                **kwargs,
             )
         except Exception as exc:
             _warn_flashinfer_li_prolog_once(exc)
             return None
-        if not self._li_prolog_outputs_ok(outputs, rows, x.device):
+        if not self._li_prolog_outputs_ok(outputs, rows, hidden_states.device):
             _warn_flashinfer_li_prolog_once(
                 ValueError("lightning_indexer_prolog_dcp returned an invalid output contract")
+            )
+            return None
+        if out_buffers is not None and not all(got is supplied for got, supplied in zip(outputs, out_buffers)):
+            _warn_flashinfer_li_prolog_once(
+                ValueError("lightning_indexer_prolog_dcp did not write the supplied output buffers")
             )
             return None
         weights, k_li, k_li_scale, q_li, q_li_scale = outputs
