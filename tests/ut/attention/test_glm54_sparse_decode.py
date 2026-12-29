@@ -128,7 +128,12 @@ def test_pass1_routes_catlass_qsfa_in_eager_and_graph_modes(monkeypatch, eager):
     monkeypatch.setitem(sys.modules, module_name, kernel)
     fallback = Mock(return_value=output)
     monkeypatch.setattr("vllm_ascend.attention.sfa_v1.DeviceOperator.execute_sparse_flash_attention_process", fallback)
-    impl = SimpleNamespace(enable_sparse_sfa_turboquant=False, qk_rope_head_dim=64, scale=0.0625)
+    impl = SimpleNamespace(
+        enable_sparse_sfa_turboquant=False,
+        qk_rope_head_dim=64,
+        scale=0.0625,
+        _try_flashinfer_qsfa_local=lambda *args, **kwargs: None,
+    )
     q_latent = torch.randn_like(output)
     q_rope = torch.randn(3, 64, 64, dtype=torch.bfloat16)
     cache = torch.empty(2, 128, 1, 656, dtype=torch.float8_e4m3fn)

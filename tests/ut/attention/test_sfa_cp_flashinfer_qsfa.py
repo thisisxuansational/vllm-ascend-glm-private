@@ -18,14 +18,36 @@ def _tensor(shape, dtype, device="npu:0"):
     return torch.empty(shape, dtype=dtype, device=device)
 
 
-def _make_case():
-    tokens, heads, dcp_size = 4, 8, 2
+def _make_case(
+    *,
+    tokens=4,
+    heads=8,
+    dcp_size=2,
+    dcp_rank=0,
+    pcp_size=1,
+    pcp_rank=0,
+    tp_size=1,
+    tp_rank=0,
+    dcp_ranks=None,
+    device="npu:0",
+):
     impl = AscendSFADCPImpl.__new__(AscendSFADCPImpl)
     impl.scale = 0.125
     impl.dcp_size = dcp_size
-    impl.dcp_rank = 0
+    impl.dcp_rank = dcp_rank
     impl._dcp_interleave_size = 1
-    impl.dcp_group = SimpleNamespace(unique_name="dcp")
+    if dcp_ranks is None:
+        dcp_ranks = tuple(range(dcp_size))
+    impl.dcp_group = SimpleNamespace(
+        unique_name="dcp",
+        world_size=dcp_size,
+        rank_in_group=dcp_rank,
+        ranks=tuple(dcp_ranks),
+    )
+    impl.pcp_group = SimpleNamespace(world_size=pcp_size, rank_in_group=pcp_rank)
+    impl.tp_group = SimpleNamespace(world_size=tp_size, rank_in_group=tp_rank)
+    impl.is_pcp_decode_sharded = False
+    impl._dcp_collective_rank_order = AscendSFADCPImpl._compute_dcp_collective_rank_order(impl.dcp_group)
     impl.enable_sparse_sfa_turboquant = False
     impl.enable_sparse_sfa_c8 = True
     impl._local_topk = False
@@ -37,12 +59,12 @@ def _make_case():
     impl.vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="glm_loop_text"))
     )
-    packed = _tensor((heads, tokens, 576), torch.bfloat16)
+    packed = _tensor((heads, tokens, 576), torch.bfloat16, device=device)
     gather_context = DCPGatherContext(gathered=packed, handle=None, restore_perm=None, split_sizes=())
-    block_table = _tensor((1, 16), torch.int32)
-    seq_lens = _tensor((1,), torch.int32)
-    topk_indices = _tensor((tokens, 2048), torch.int32)
-    actual_seq_lengths_query = _tensor((1,), torch.int32)
+    block_table = _tensor((1, 16), torch.int32, device=device)
+    seq_lens = _tensor((1,), torch.int32, device=device)
+    topk_indices = _tensor((tokens, 2048), torch.int32, device=device)
+    actual_seq_lengths_query = _tensor((1,), torch.int32, device=device)
     dcp_context = SimpleNamespace(
         block_table=block_table,
         seq_lens=seq_lens,
@@ -56,9 +78,9 @@ def _make_case():
         block_size=128,
     )
     args = {
-        "ql_nope": _tensor((tokens, heads, 512), torch.bfloat16),
-        "q_pe": _tensor((tokens, heads, 64), torch.bfloat16),
-        "kv_cache": (_tensor((1, 128, 1, 656), torch.float8_e4m3fn),),
+        "ql_nope": _tensor((tokens, heads, 512), torch.bfloat16, device=device),
+        "q_pe": _tensor((tokens, heads, 64), torch.bfloat16, device=device),
+        "kv_cache": (_tensor((1, 128, 1, 656), torch.float8_e4m3fn, device=device),),
         "gather_context": gather_context,
         "topk_indices": topk_indices,
         "attn_metadata": attn_metadata,
@@ -91,6 +113,45 @@ def test_flashinfer_qsfa_eligible(env):
         assert impl._flashinfer_qsfa_eligible(**args)
 
 
+@pytest.mark.parametrize(
+    "dcp_size, pcp_size, tp_size, dcp_ranks",
+    [
+        pytest.param(2, 2, 2, (0, 1), id="dcp-equals-pcp"),
+        pytest.param(4, 2, 2, (0, 2, 1, 3), id="tp-times-pcp-old-ranks"),
+        pytest.param(4, 2, 2, (0, 1, 2, 3), id="tp-times-pcp-sorted-ranks"),
+    ],
+)
+def test_flashinfer_qsfa_eligible_with_pcp(env, dcp_size, pcp_size, tp_size, dcp_ranks):
+    with FakeTensorMode():
+        impl, args = _make_case(
+            dcp_size=dcp_size,
+            pcp_size=pcp_size,
+            tp_size=tp_size,
+            dcp_ranks=dcp_ranks,
+        )
+        assert impl._flashinfer_qsfa_eligible(**args)
+
+
+@pytest.mark.parametrize(
+    "mode, capturing",
+    [
+        pytest.param(CUDAGraphMode.FULL, False, id="full-graph"),
+        pytest.param(CUDAGraphMode.NONE, True, id="capturing"),
+        pytest.param(CUDAGraphMode.FULL, True, id="full-graph-capturing"),
+    ],
+)
+def test_flashinfer_qsfa_eligible_allows_graph_capture(env, monkeypatch, mode, capturing):
+    monkeypatch.setattr(
+        glm54_sparse_decode,
+        "get_forward_context",
+        lambda: SimpleNamespace(cudagraph_runtime_mode=mode),
+    )
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: capturing)
+    with FakeTensorMode():
+        impl, args = _make_case()
+        assert impl._flashinfer_qsfa_eligible(**args)
+
+
 def test_flashinfer_qsfa_eligibility_rejects_each_condition(monkeypatch):
     def set_config_false():
         monkeypatch.setattr(
@@ -107,18 +168,40 @@ def test_flashinfer_qsfa_eligibility_rejects_each_condition(monkeypatch):
     def set_model_type(impl, args):
         impl.vllm_config.model_config.hf_text_config.model_type = "other"
 
-    def set_graph_mode(impl, args):
-        monkeypatch.setattr(
-            glm54_sparse_decode,
-            "get_forward_context",
-            lambda: SimpleNamespace(cudagraph_runtime_mode=CUDAGraphMode.FULL),
+    def set_pcp_decode_sharded(impl, args):
+        impl.pcp_group = SimpleNamespace(world_size=2, rank_in_group=0)
+        impl.is_pcp_decode_sharded = True
+
+    def set_pcp_indivisible(impl, args):
+        impl.pcp_group = SimpleNamespace(world_size=2, rank_in_group=0)
+        impl.tp_group = SimpleNamespace(world_size=1, rank_in_group=0)
+        impl.dcp_size = 3
+        impl.dcp_group.world_size = 3
+        impl.dcp_group.ranks = (0, 1, 2)
+
+    def set_pcp_head_group_mismatch(impl, args):
+        impl.pcp_group = SimpleNamespace(world_size=2, rank_in_group=0)
+        impl.tp_group = SimpleNamespace(world_size=1, rank_in_group=0)
+        impl.dcp_size = 4
+        impl.dcp_group.world_size = 4
+        impl.dcp_group.ranks = (0, 1, 2, 3)
+
+    def set_pcp_expanded_layout(impl, args):
+        impl.pcp_group = SimpleNamespace(world_size=2, rank_in_group=0)
+        impl.tp_group = SimpleNamespace(world_size=2, rank_in_group=0)
+        impl.dcp_size = 4
+        impl.dcp_group.world_size = 4
+        impl.dcp_group.ranks = (0, 1, 2, 3)
+        args["gather_context"] = args["gather_context"]._replace(
+            gathered=_tensor((7, 4, 576), torch.bfloat16)
         )
 
-    def set_stream_capturing(impl, args):
-        monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: True)
-
-    def set_pcp_world(impl, args):
-        monkeypatch.setattr(glm54_sparse_decode, "get_pcp_group", lambda: SimpleNamespace(world_size=2))
+    def set_pcp_expanded_heads(impl, args):
+        impl.pcp_group = SimpleNamespace(world_size=2, rank_in_group=0)
+        impl.tp_group = SimpleNamespace(world_size=1, rank_in_group=0)
+        args["gather_context"] = args["gather_context"]._replace(
+            gathered=_tensor((512, 4, 576), torch.bfloat16)
+        )
 
     def set_turboquant(impl, args):
         impl.enable_sparse_sfa_turboquant = True
@@ -239,7 +322,7 @@ def test_flashinfer_qsfa_eligibility_rejects_each_condition(monkeypatch):
         args["kv_cache"] = (_tensor((1, 64, 1, 656), torch.float8_e4m3fn),)
 
     def set_kv_noncontiguous(impl, args):
-        kv = _tensor((1, 128, 656, 1), torch.float8_e4m3fn).transpose(2, 3)
+        kv = _tensor((1, 128, 1, 1312), torch.float8_e4m3fn)[..., ::2]
         args["kv_cache"] = (kv,)
 
     def set_topk_device(impl, args):
@@ -308,9 +391,11 @@ def test_flashinfer_qsfa_eligibility_rejects_each_condition(monkeypatch):
         ("config", lambda impl, args: set_config_false()),
         ("is_950", lambda impl, args: set_not_950()),
         ("model_type", set_model_type),
-        ("graph_mode", set_graph_mode),
-        ("stream_capturing", set_stream_capturing),
-        ("pcp", set_pcp_world),
+        ("pcp_decode_sharded", set_pcp_decode_sharded),
+        ("pcp_indivisible", set_pcp_indivisible),
+        ("pcp_head_group_mismatch", set_pcp_head_group_mismatch),
+        ("pcp_expanded_layout", set_pcp_expanded_layout),
+        ("pcp_expanded_heads", set_pcp_expanded_heads),
         ("turboquant", set_turboquant),
         ("c8", clear_c8),
         ("dcp_size", set_dcp_size),
@@ -477,6 +562,116 @@ def test_try_flashinfer_qsfa_skips_when_operator_unavailable(env, monkeypatch):
         monkeypatch.setattr(torch.ops.vllm, "dcp_a2a_packed_fused", a2a, raising=False)
         assert impl._try_flashinfer_qsfa(**args, return_lse=False) is None
         a2a.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "dcp_ranks, expected_groups",
+    [
+        pytest.param(
+            (0, 4, 1, 5, 2, 6, 3, 7),
+            (0, 0, 1, 1, 2, 2, 3, 3),
+            id="old-logical-pcp-first-ranks",
+        ),
+        pytest.param(
+            (0, 1, 2, 3, 4, 5, 6, 7),
+            (0, 1, 2, 3, 0, 1, 2, 3),
+            id="sorted-collective-ranks",
+        ),
+    ],
+)
+def test_try_flashinfer_qsfa_expands_pcp_query_head_order(env, monkeypatch, dcp_ranks, expected_groups):
+    tokens = 3
+    dcp_size, pcp_size, tp_size = 8, 2, 4
+    head_groups = dcp_size // pcp_size
+    local_heads = 2
+    gathered_heads = head_groups * local_heads
+    expanded_heads = local_heads * dcp_size
+    impl, args = _make_case(
+        tokens=tokens,
+        heads=local_heads,
+        dcp_size=dcp_size,
+        pcp_size=pcp_size,
+        tp_size=tp_size,
+        dcp_ranks=dcp_ranks,
+        device="cpu",
+    )
+    packed = (
+        torch.arange(gathered_heads, dtype=torch.float32)
+        .view(gathered_heads, 1, 1)
+        .expand(gathered_heads, tokens, 576)
+        .contiguous()
+        .to(torch.bfloat16)
+    )
+    args["gather_context"] = args["gather_context"]._replace(gathered=packed)
+    args["dcp_context"].gather_context = args["gather_context"]
+    captured = {}
+
+    def op(packed_query, *rest, **kwargs):
+        captured["packed_query"] = packed_query
+        peer_words = tokens * (local_heads * 256 + local_heads)
+        return torch.zeros((dcp_size, peer_words), dtype=torch.int32)
+
+    def a2a(send, tokens_arg, local_heads_arg, dcp_size_arg, group_name, *, return_lse=False):
+        captured["a2a"] = (send, tokens_arg, local_heads_arg, dcp_size_arg, group_name, return_lse)
+        return torch.zeros((tokens_arg, local_heads_arg, 512), dtype=torch.float32)
+
+    monkeypatch.setattr(impl, "_flashinfer_qsfa_eligible", lambda *a, **kw: True)
+    monkeypatch.setattr(sfa_cp, "_get_flashinfer_qsfa_op", lambda: op)
+    monkeypatch.setattr(torch.ops.vllm, "dcp_a2a_packed_fused", a2a, raising=False)
+    result = impl._try_flashinfer_qsfa(**args, return_lse=False)
+    expanded = captured["packed_query"]
+    assert expanded.shape == (expanded_heads, tokens, 576)
+    expected_heads = [
+        group * local_heads + head
+        for group in expected_groups
+        for head in range(local_heads)
+    ]
+    assert expanded[:, 0, 0].to(torch.float32).tolist() == expected_heads
+    assert captured["a2a"][1:4] == (tokens, local_heads, dcp_size)
+    assert result.shape == (tokens, local_heads, 512)
+    assert result.dtype == torch.bfloat16
+
+
+def test_try_flashinfer_qsfa_reorders_dcp_send_rows(env, monkeypatch):
+    tokens = 3
+    dcp_size, pcp_size, tp_size = 8, 2, 4
+    local_heads = 1
+    head_groups = dcp_size // pcp_size
+    gathered_heads = head_groups * local_heads
+    dcp_ranks = (0, 4, 1, 5, 2, 6, 3, 7)
+    impl, args = _make_case(
+        tokens=tokens,
+        heads=local_heads,
+        dcp_size=dcp_size,
+        pcp_size=pcp_size,
+        tp_size=tp_size,
+        dcp_ranks=dcp_ranks,
+        device="cpu",
+    )
+    args["gather_context"] = args["gather_context"]._replace(
+        gathered=_tensor((gathered_heads, tokens, 576), torch.bfloat16, device="cpu")
+    )
+    args["dcp_context"].gather_context = args["gather_context"]
+    peer_words = tokens * (local_heads * 256 + local_heads)
+    send = torch.arange(dcp_size * peer_words, dtype=torch.int32).reshape(dcp_size, peer_words)
+    captured = {}
+
+    def op(*args_op, **kwargs):
+        return send
+
+    def a2a(send_arg, tokens_arg, local_heads_arg, dcp_size_arg, group_name, *, return_lse=False):
+        captured["send"] = send_arg
+        captured["args"] = (tokens_arg, local_heads_arg, dcp_size_arg, group_name)
+        return torch.zeros((tokens_arg, local_heads_arg, 512), dtype=torch.float32)
+
+    monkeypatch.setattr(impl, "_flashinfer_qsfa_eligible", lambda *a, **kw: True)
+    monkeypatch.setattr(sfa_cp, "_get_flashinfer_qsfa_op", lambda: op)
+    monkeypatch.setattr(torch.ops.vllm, "dcp_a2a_packed_fused", a2a, raising=False)
+    result = impl._try_flashinfer_qsfa(**args, return_lse=False)
+    inverse = torch.tensor([0, 2, 4, 6, 1, 3, 5, 7], dtype=torch.long)
+    assert torch.equal(captured["send"], send.index_select(0, inverse))
+    assert captured["args"] == (tokens, local_heads, dcp_size, "dcp")
+    assert result.shape == (tokens, local_heads, 512)
 
 
 def test_get_flashinfer_qsfa_op_warns_once_on_import_failure(monkeypatch):

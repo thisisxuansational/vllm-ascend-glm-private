@@ -165,17 +165,39 @@ def test_pcp_is_allowed_for_dcp1_and_rejected_for_dcp_gt1(env, monkeypatch):
         assert result.dtype == torch.bfloat16
 
 
-@pytest.mark.parametrize("case", ["graph", "padded", "topk_config", "topk_tensor"])
+@pytest.mark.parametrize(
+    "mode, capturing",
+    [
+        pytest.param(CUDAGraphMode.FULL, False, id="full-graph"),
+        pytest.param(CUDAGraphMode.NONE, True, id="capturing"),
+        pytest.param(CUDAGraphMode.FULL, True, id="full-graph-capturing"),
+    ],
+)
+def test_try_flashinfer_qsfa_local_allows_graph_capture(env, monkeypatch, mode, capturing):
+    monkeypatch.setattr(
+        glm54_sparse_decode,
+        "get_forward_context",
+        lambda: SimpleNamespace(cudagraph_runtime_mode=mode),
+    )
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: capturing)
+    with FakeTensorMode():
+        impl, args = _make_case()
+        packed = _tensor((8, 4, 576), torch.bfloat16)
+        _patch_prep(monkeypatch, packed)
+        send = _tensor((1, 4 * (8 * 256 + 8)), torch.int32)
+        op = Mock(return_value=send)
+        monkeypatch.setattr(sfa_v1, "get_flashinfer_qsfa_op", lambda: op)
+        result = _call(impl, args)
+    op.assert_called_once()
+    assert result.shape == (4, 8, 512)
+    assert result.dtype == torch.bfloat16
+
+
+@pytest.mark.parametrize("case", ["padded", "topk_config", "topk_tensor"])
 def test_try_flashinfer_qsfa_local_rejects_before_prep(env, monkeypatch, case):
     with FakeTensorMode():
         impl, args = _make_case()
-        if case == "graph":
-            monkeypatch.setattr(
-                glm54_sparse_decode,
-                "get_forward_context",
-                lambda: SimpleNamespace(cudagraph_runtime_mode=CUDAGraphMode.FULL),
-            )
-        elif case == "padded":
+        if case == "padded":
             args["attn_metadata"].num_input_tokens = 5
         elif case == "topk_config":
             impl.vllm_config.model_config.hf_text_config.index_topk = 1024

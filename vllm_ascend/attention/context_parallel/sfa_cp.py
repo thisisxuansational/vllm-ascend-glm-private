@@ -564,6 +564,89 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
                 break
         if self._dcp_index_topk <= 0:
             raise RuntimeError("index_topk must be set in the model config for DCP SFA.")
+        self._dcp_collective_rank_order = self._compute_dcp_collective_rank_order(self.dcp_group)
+        self._pcp_head_group_index_cache: dict[torch.device, tuple[tuple[int, ...], torch.Tensor]] = {}
+        self._dcp_send_index_cache: dict[torch.device, torch.Tensor] = {}
+
+    @staticmethod
+    def _compute_dcp_collective_rank_order(dcp_group) -> tuple[int, ...] | None:
+        ranks = getattr(dcp_group, "ranks", None) if dcp_group is not None else None
+        if ranks is None:
+            return None
+        ranks = list(ranks)
+        if not ranks:
+            return None
+        collective_ranks = sorted(ranks)
+        return tuple(collective_ranks.index(rank) for rank in ranks)
+
+    def _flashinfer_qsfa_pcp_size(self) -> int:
+        pcp_group = getattr(self, "pcp_group", None)
+        if pcp_group is None:
+            pcp_group = get_pcp_group()
+        return int(getattr(pcp_group, "world_size", 1))
+
+    def _pcp_head_group_index(self, device: torch.device, mapping: tuple[int, ...]) -> torch.Tensor:
+        cache = getattr(self, "_pcp_head_group_index_cache", None)
+        if cache is None:
+            cache = {}
+            self._pcp_head_group_index_cache = cache
+        entry = cache.get(device)
+        if entry is None or entry[0] != mapping:
+            entry = (mapping, torch.tensor(mapping, dtype=torch.long, device=device))
+            cache[device] = entry
+        return entry[1]
+
+    def _expand_pcp_packed_query(self, packed_query: torch.Tensor, pcp_size: int) -> torch.Tensor:
+        if pcp_size <= 1:
+            return packed_query
+        head_groups = self.dcp_size // pcp_size
+        if head_groups <= 0:
+            raise RuntimeError(f"PCP packed query expansion requires positive head groups, got {head_groups}.")
+        if packed_query.shape[0] % head_groups != 0:
+            raise RuntimeError(
+                "PCP packed query head count must be divisible by head groups: "
+                f"heads={packed_query.shape[0]}, head_groups={head_groups}."
+            )
+        local_heads = packed_query.shape[0] // head_groups
+        if local_heads <= 0:
+            raise RuntimeError(f"PCP packed query expansion requires positive local heads, got {local_heads}.")
+        if head_groups == 1:
+            return packed_query.repeat(pcp_size, 1, 1)
+        tokens = packed_query.shape[1]
+        ranks = getattr(self.dcp_group, "ranks", None)
+        if ranks is None or len(ranks) < self.dcp_size:
+            raise RuntimeError("PCP packed query expansion requires dcp_group.ranks.")
+        tp_size = self.tp_group.world_size
+        mapping = tuple(int(ranks[p]) % tp_size for p in range(self.dcp_size))
+        index = self._pcp_head_group_index(packed_query.device, mapping)
+        return (
+            packed_query.reshape(head_groups, local_heads, tokens, packed_query.shape[2])
+            .index_select(0, index)
+            .reshape(-1, tokens, packed_query.shape[2])
+        )
+
+    def _reorder_dcp_send_rows(self, send: torch.Tensor) -> torch.Tensor:
+        order = getattr(self, "_dcp_collective_rank_order", None)
+        if order is None:
+            return send
+        if len(order) != send.shape[0]:
+            raise RuntimeError(
+                f"DCP collective rank order length {len(order)} does not match send rows {send.shape[0]}."
+            )
+        if order == tuple(range(len(order))):
+            return send
+        inverse = [0] * len(order)
+        for logical, collective in enumerate(order):
+            inverse[collective] = logical
+        cache = getattr(self, "_dcp_send_index_cache", None)
+        if cache is None:
+            cache = {}
+            self._dcp_send_index_cache = cache
+        index = cache.get(send.device)
+        if index is None:
+            index = torch.tensor(inverse, dtype=torch.long, device=send.device)
+            cache[send.device] = index
+        return send.index_select(0, index)
 
     def _fused_preprocess_type(self) -> PreprocessType | None:
         # K3.1 without PCP writes owner-masked DCP slots directly through PROLOG_V3.
@@ -931,7 +1014,7 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
             dcp_rank=self.dcp_rank,
             interleave=self._dcp_interleave_size,
             dcp_group=self.dcp_group,
-            allow_pcp=False,
+            allow_pcp=True,
             local_topk=self._local_topk,
             kv_gather_pending=dcp_context.kv_gather_block_ids is not None,
             configured_topk=self._dcp_index_topk,
@@ -941,6 +1024,28 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
             packed_kv_head_dim=self.sfa_qsfa_packed_kv_head_dim,
         ):
             return False
+        pcp_size = self._flashinfer_qsfa_pcp_size()
+        pcp_head_groups = 1
+        if pcp_size > 1:
+            if getattr(self, "is_pcp_decode_sharded", False):
+                return False
+            if self.dcp_size % pcp_size != 0:
+                return False
+            pcp_head_groups = self.dcp_size // pcp_size
+            if pcp_head_groups != 1:
+                tp_group = getattr(self, "tp_group", None)
+                if pcp_head_groups != getattr(tp_group, "world_size", None):
+                    return False
+                ranks = getattr(self.dcp_group, "ranks", None)
+                if ranks is None or len(ranks) < self.dcp_size:
+                    return False
+        packed_query_heads = None
+        if pcp_size > 1:
+            gathered = gather_context.gathered if gather_context is not None else None
+            if gathered is not None:
+                if gathered.ndim != 3 or gathered.shape[0] % pcp_head_groups != 0:
+                    return False
+                packed_query_heads = (gathered.shape[0] // pcp_head_groups) * self.dcp_size
         return flashinfer_qsfa_tensor_eligible(
             ql_nope,
             q_pe,
@@ -952,6 +1057,7 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
             actual_seq_lengths_query,
             attn_metadata,
             dcp_size=self.dcp_size,
+            packed_query_heads=packed_query_heads,
         )
 
     def _try_flashinfer_qsfa(
@@ -983,7 +1089,10 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         if gather_context.handle is not None:
             gather_context.handle.wait()
             gather_context = gather_context._replace(handle=None)
-        packed_query = gather_context.gathered
+        packed_query = self._expand_pcp_packed_query(
+            gather_context.gathered,
+            self._flashinfer_qsfa_pcp_size(),
+        )
         tokens = packed_query.shape[1]
         local_heads = packed_query.shape[0] // self.dcp_size
         send = run_flashinfer_qsfa(
@@ -999,6 +1108,7 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
             dcp_rank=self.dcp_rank,
             interleave=self._dcp_interleave_size,
         )
+        send = self._reorder_dcp_send_rows(send)
         merged = torch.ops.vllm.dcp_a2a_packed_fused(
             send,
             tokens,

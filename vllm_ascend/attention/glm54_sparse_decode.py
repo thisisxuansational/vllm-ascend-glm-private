@@ -100,11 +100,8 @@ def flashinfer_qsfa_environment_eligible(
     hf_text_config = getattr(model_config, "hf_text_config", None)
     if getattr(hf_text_config, "model_type", None) != "glm_loop_text":
         return False
-    if (
-        get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.NONE
-        or torch.npu.is_current_stream_capturing()
-    ):
-        return False
+    # The fused operator is capture-safe: its launcher submits through the
+    # active TorchNPU stream and requires a prior warmup for each specialization.
     if enable_sparse_sfa_turboquant or not enable_sparse_sfa_c8:
         return False
     if not allow_pcp and get_pcp_group().world_size != 1:
@@ -149,6 +146,7 @@ def flashinfer_qsfa_tensor_eligible(
     attn_metadata,
     *,
     dcp_size: int,
+    packed_query_heads: int | None = None,
 ) -> bool:
     if ql_nope.dtype != torch.bfloat16 or q_pe is None or q_pe.dtype != torch.bfloat16:
         return False
@@ -163,9 +161,10 @@ def flashinfer_qsfa_tensor_eligible(
     if packed_query.ndim != 3 or packed_query.shape[2] != 576 or not packed_query.is_contiguous():
         return False
     heads, tokens, _ = packed_query.shape
-    if heads not in FLASHINFER_QSFA_SUPPORTED_HEADS or not (1 <= tokens <= 1024):
+    effective_heads = heads if packed_query_heads is None else packed_query_heads
+    if effective_heads not in FLASHINFER_QSFA_SUPPORTED_HEADS or not (1 <= tokens <= 1024):
         return False
-    if heads % dcp_size:
+    if effective_heads % dcp_size:
         return False
     if q_pe.device != ql_nope.device or packed_query.device != ql_nope.device:
         return False
