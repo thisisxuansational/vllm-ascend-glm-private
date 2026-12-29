@@ -213,3 +213,38 @@ def test_try_flashinfer_qsfa_local_rejects_before_prep(env, monkeypatch, case):
         assert _call(impl, args) is None
     prep.assert_not_called()
     op.assert_not_called()
+
+
+def test_try_flashinfer_qsfa_local_uses_split_q_path(env, monkeypatch):
+    with FakeTensorMode():
+        impl, args = _make_case(heads=64)
+        args["attn_metadata"].query_start_loc = _tensor((2,), torch.int32)
+        send = _tensor((1, 4 * (64 * 256 + 64)), torch.int32)
+        split_op = Mock(return_value=send)
+        op = Mock(side_effect=AssertionError("packed fallback must not run"))
+        prep = Mock(side_effect=AssertionError("split path must not prepare packed query"))
+        module_name = "vllm_ascend.ops.triton.query_gather_prep"
+        module = ModuleType(module_name)
+        module.prep_query_head_major = prep
+        monkeypatch.setitem(sys.modules, module_name, module)
+        monkeypatch.setattr(sfa_v1, "get_flashinfer_qsfa_op", lambda: op)
+        monkeypatch.setattr(sfa_v1, "get_flashinfer_qsfa_split_op", lambda: split_op)
+        result = _call(impl, args)
+
+    split_op.assert_called_once()
+    op_args, op_kwargs = split_op.call_args
+    assert op_args[0] is args["ql_nope"]
+    assert op_args[1] is args["q_pe"]
+    assert op_args[2] is args["kv_cache"][0]
+    assert op_args[3] is args["topk_indices"]
+    assert op_args[4] is args["attn_metadata"].block_table
+    assert op_args[5] is args["attn_metadata"].query_start_loc
+    assert op_args[6] is args["actual_seq_lengths_key"]
+    assert op_kwargs == {
+        "scale_value": impl.scale,
+        "cumulative_q": True,
+        "cumulative_kv": False,
+    }
+    assert result.shape == (4, 64, 512)
+    assert result.dtype == torch.bfloat16
+    prep.assert_not_called()

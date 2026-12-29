@@ -36,7 +36,9 @@ QLI_KV_LENGTHS = (16384, 921600)
 FLASHINFER_QSFA_SUPPORTED_HEADS = (8, 16, 32, 64, 128, 256, 512)
 
 _FLASHINFER_QSFA_OP = None
+_FLASHINFER_QSFA_SPLIT_OP = None
 _FLASHINFER_QSFA_UNAVAILABLE = False
+_FLASHINFER_QSFA_SPLIT_UNAVAILABLE = False
 _FLASHINFER_QSFA_WARNED = False
 
 
@@ -59,6 +61,26 @@ def get_flashinfer_qsfa_op():
         return None
     _FLASHINFER_QSFA_OP = glm54_qsfa
     return glm54_qsfa
+
+
+def get_flashinfer_qsfa_split_op():
+    global _FLASHINFER_QSFA_SPLIT_OP, _FLASHINFER_QSFA_SPLIT_UNAVAILABLE
+    if _FLASHINFER_QSFA_SPLIT_UNAVAILABLE:
+        return None
+    if _FLASHINFER_QSFA_SPLIT_OP is not None:
+        return _FLASHINFER_QSFA_SPLIT_OP
+    try:
+        from flashinfer.catlass_dsl.models.glm_v5.glm54_qsfa import pipeline
+
+        op = getattr(pipeline, "run_packed_split_q", None)
+        if op is None:
+            _FLASHINFER_QSFA_SPLIT_UNAVAILABLE = True
+            return None
+    except Exception:
+        _FLASHINFER_QSFA_SPLIT_UNAVAILABLE = True
+        return None
+    _FLASHINFER_QSFA_SPLIT_OP = op
+    return op
 
 
 def glm54_configured_index_topk(vllm_config) -> int:
@@ -134,6 +156,52 @@ def flashinfer_qsfa_environment_eligible(
     return True
 
 
+def _flashinfer_qsfa_shared_tensor_eligible(
+    device,
+    tokens,
+    kv_cache,
+    topk_indices,
+    block_table,
+    kv_lengths,
+    query_lengths,
+) -> bool:
+    if kv_cache is None or len(kv_cache) == 0:
+        return False
+    kv = kv_cache[0]
+    if kv.device != device or kv.dtype != torch.float8_e4m3fn:
+        return False
+    if kv.ndim != 4 or tuple(kv.shape[1:]) != (128, 1, 656) or not kv.is_contiguous():
+        return False
+    if topk_indices.device != device:
+        return False
+    if topk_indices.dtype != torch.int32 or not topk_indices.is_contiguous():
+        return False
+    if tuple(topk_indices.shape) not in ((tokens, 2048), (tokens, 1, 2048)):
+        return False
+    if block_table is None or block_table.dtype not in (torch.int32, torch.uint16):
+        return False
+    if block_table.ndim != 2 or not block_table.is_contiguous() or block_table.device != device:
+        return False
+    batch = block_table.shape[0]
+    if batch <= 0:
+        return False
+    if kv_lengths is None or kv_lengths.dtype != torch.int32 or kv_lengths.ndim != 1:
+        return False
+    if kv_lengths.device != device:
+        return False
+    if kv_lengths.numel() != batch or not kv_lengths.is_contiguous():
+        return False
+    if query_lengths is None or query_lengths.dtype != torch.int32:
+        return False
+    if query_lengths.device != device:
+        return False
+    if query_lengths.ndim != 1 or query_lengths.numel() not in (batch, batch + 1):
+        return False
+    if not query_lengths.is_contiguous():
+        return False
+    return True
+
+
 def flashinfer_qsfa_tensor_eligible(
     ql_nope,
     q_pe,
@@ -170,41 +238,50 @@ def flashinfer_qsfa_tensor_eligible(
         return False
     if tokens != ql_nope.shape[0]:
         return False
-    if kv_cache is None or len(kv_cache) == 0:
+    return _flashinfer_qsfa_shared_tensor_eligible(
+        ql_nope.device,
+        tokens,
+        kv_cache,
+        topk_indices,
+        block_table,
+        kv_lengths,
+        query_lengths,
+    )
+
+
+def flashinfer_qsfa_split_tensor_eligible(
+    ql_nope,
+    q_pe,
+    kv_cache,
+    topk_indices,
+    block_table,
+    kv_lengths,
+    query_lengths,
+) -> bool:
+    if ql_nope.dtype != torch.bfloat16 or q_pe is None or q_pe.dtype != torch.bfloat16:
         return False
-    kv = kv_cache[0]
-    if kv.device != ql_nope.device or kv.dtype != torch.float8_e4m3fn:
+    if ql_nope.device.type != "npu":
         return False
-    if kv.ndim != 4 or tuple(kv.shape[1:]) != (128, 1, 656) or not kv.is_contiguous():
+    if ql_nope.ndim != 3 or q_pe.ndim != 3 or ql_nope.shape[:2] != q_pe.shape[:2]:
         return False
-    if topk_indices.device != ql_nope.device:
+    if ql_nope.shape[-1] != 512 or q_pe.shape[-1] != 64:
         return False
-    if topk_indices.dtype != torch.int32 or not topk_indices.is_contiguous():
+    if q_pe.device != ql_nope.device:
         return False
-    if tuple(topk_indices.shape) not in ((tokens, 2048), (tokens, 1, 2048)):
+    tokens, heads, _ = ql_nope.shape
+    if heads != 64 or not (1 <= tokens <= 1024):
         return False
-    if block_table is None or block_table.dtype not in (torch.int32, torch.uint16):
+    if not ql_nope.is_contiguous() or not q_pe.is_contiguous():
         return False
-    if block_table.ndim != 2 or not block_table.is_contiguous() or block_table.device != ql_nope.device:
-        return False
-    batch = block_table.shape[0]
-    if batch <= 0:
-        return False
-    if kv_lengths is None or kv_lengths.dtype != torch.int32 or kv_lengths.ndim != 1:
-        return False
-    if kv_lengths.device != ql_nope.device:
-        return False
-    if kv_lengths.numel() != batch or not kv_lengths.is_contiguous():
-        return False
-    if query_lengths is None or query_lengths.dtype != torch.int32:
-        return False
-    if query_lengths.device != ql_nope.device:
-        return False
-    if query_lengths.ndim != 1 or query_lengths.numel() not in (batch, batch + 1):
-        return False
-    if not query_lengths.is_contiguous():
-        return False
-    return True
+    return _flashinfer_qsfa_shared_tensor_eligible(
+        ql_nope.device,
+        tokens,
+        kv_cache,
+        topk_indices,
+        block_table,
+        kv_lengths,
+        query_lengths,
+    )
 
 
 def run_flashinfer_qsfa(
@@ -235,6 +312,32 @@ def run_flashinfer_qsfa(
         cumulative_q=True,
         cumulative_kv=False,
         backend="catlass_dsl",
+    )
+
+
+def run_flashinfer_qsfa_split(
+    op,
+    q_nope,
+    q_rope,
+    kv,
+    topk_indices,
+    block_table,
+    query_lengths,
+    kv_lengths,
+    *,
+    scale,
+):
+    return op(
+        q_nope,
+        q_rope,
+        kv,
+        topk_indices,
+        block_table,
+        query_lengths,
+        kv_lengths,
+        scale_value=scale,
+        cumulative_q=True,
+        cumulative_kv=False,
     )
 
 

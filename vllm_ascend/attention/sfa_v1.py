@@ -37,13 +37,16 @@ from vllm_ascend.attention.glm54_sparse_decode import (
     QSFA_MAX_BATCH,
     QSFA_QUERY_TOKENS,
     flashinfer_qsfa_environment_eligible,
+    flashinfer_qsfa_split_tensor_eligible,
     flashinfer_qsfa_tensor_eligible,
     get_catlass_qsfa_query_offsets,
     get_flashinfer_qsfa_op,
+    get_flashinfer_qsfa_split_op,
     is_uniform_decode,
     qsfa_enabled,
     qsfa_fits_page_table,
     run_flashinfer_qsfa,
+    run_flashinfer_qsfa_split,
     supports_glm54_sparse_decode,
     try_qsfa,
     unpack_flashinfer_qsfa_single_rank,
@@ -2140,10 +2143,36 @@ class AscendSFAImpl(MLAAttentionImpl):
         op = get_flashinfer_qsfa_op()
         if op is None:
             return None
+        block_table = getattr(attn_metadata, "block_table", None)
+        query_lengths = getattr(attn_metadata, "query_start_loc", None)
+        if query_lengths is None:
+            query_lengths = actual_seq_lengths_query
+        split_op = get_flashinfer_qsfa_split_op()
+        if split_op is not None and flashinfer_qsfa_split_tensor_eligible(
+            ql_nope,
+            q_pe,
+            kv_cache,
+            topk_indices,
+            block_table,
+            actual_seq_lengths_key,
+            query_lengths,
+        ):
+            send = run_flashinfer_qsfa_split(
+                split_op,
+                ql_nope,
+                q_pe,
+                kv_cache[0],
+                topk_indices,
+                block_table,
+                query_lengths,
+                actual_seq_lengths_key,
+                scale=self.scale,
+            )
+            tokens, heads = ql_nope.shape[0], ql_nope.shape[1]
+            return unpack_flashinfer_qsfa_single_rank(send, tokens, heads)
         from vllm_ascend.ops.triton.query_gather_prep import prep_query_head_major
 
         packed_query = prep_query_head_major(ql_nope, q_pe)
-        block_table = getattr(attn_metadata, "block_table", None)
         if not flashinfer_qsfa_tensor_eligible(
             ql_nope,
             q_pe,
@@ -2152,7 +2181,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             topk_indices,
             block_table,
             actual_seq_lengths_key,
-            actual_seq_lengths_query,
+            query_lengths,
             attn_metadata,
             dcp_size=1,
         ):
@@ -2163,7 +2192,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             kv_cache[0],
             topk_indices,
             block_table,
-            actual_seq_lengths_query,
+            query_lengths,
             actual_seq_lengths_key,
             scale=self.scale,
             dcp_size=1,
