@@ -129,11 +129,11 @@ TQ_TILE_SIZE = 128
 SFA_NOPE_PROLOG_SUPPORTED_DIMS = ((256, 512, 1536), (256, 512, 2048))
 
 
-def _get_token_major_workspace(device, dtype):
+def _get_token_major_workspace(device, dtype, heads):
     """Return the frame's padded token-major Q workspace from flashinfer."""
     from flashinfer.catlass_dsl.models.glm_v5.glm54_qsfa import pipeline
 
-    return pipeline.get_token_major_workspace(device, dtype)
+    return pipeline.get_token_major_workspace(device, dtype, heads)
 
 
 def generate_smla_plan(metadata, num_heads, head_dim, topk, cu_seqlens_q, topk_length, *, hif8=False):
@@ -2152,7 +2152,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         if heads < 64 and tokens <= 1024:
             from vllm_ascend.ops.triton.query_gather_prep import prep_query_padded_token_major
 
-            packed_query = _get_token_major_workspace(ql_nope.device, ql_nope.dtype)
+            packed_query = _get_token_major_workspace(ql_nope.device, ql_nope.dtype, heads)
             prep_query_padded_token_major(ql_nope, q_pe, packed_query, heads)
             packed_query._flashinfer_qsfa_padded_heads = heads
             packed_query._flashinfer_qsfa_padded_tokens = tokens

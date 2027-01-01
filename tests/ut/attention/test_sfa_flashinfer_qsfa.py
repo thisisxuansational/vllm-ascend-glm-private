@@ -88,7 +88,7 @@ def _patch_token_major(monkeypatch, workspace):
     module = _prep_module(monkeypatch)
     prep = Mock(return_value=None)
     module.prep_query_padded_token_major = prep
-    monkeypatch.setattr(sfa_v1, "_get_token_major_workspace", lambda device, dtype: workspace)
+    monkeypatch.setattr(sfa_v1, "_get_token_major_workspace", lambda device, dtype, heads: workspace)
     return prep, module
 
 
@@ -110,7 +110,7 @@ def env(monkeypatch):
 def test_try_flashinfer_qsfa_local_maps_arguments(env, monkeypatch):
     with FakeTensorMode():
         impl, args = _make_case()
-        workspace = _tensor((1024, 64, 576), torch.bfloat16)
+        workspace = _tensor((1024, 32, 576), torch.bfloat16)
         prep, _ = _patch_token_major(monkeypatch, workspace)
         send = _tensor((1, 4 * (8 * 256 + 8)), torch.int32)
         op = Mock(side_effect=AssertionError("hot path calls the pipeline directly"))
@@ -192,7 +192,7 @@ def test_pcp_is_allowed_for_dcp1_and_rejected_for_dcp_gt1(env, monkeypatch):
             allow_pcp=False,
             **common,
         )
-        workspace = _tensor((1024, 64, 576), torch.bfloat16)
+        workspace = _tensor((1024, 32, 576), torch.bfloat16)
         _patch_token_major(monkeypatch, workspace)
         send = _tensor((1, 4 * (8 * 256 + 8)), torch.int32)
         monkeypatch.setattr(sfa_v1, "get_flashinfer_qsfa_op", lambda: object())
@@ -219,7 +219,7 @@ def test_try_flashinfer_qsfa_local_allows_graph_capture(env, monkeypatch, mode, 
     monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: capturing)
     with FakeTensorMode():
         impl, args = _make_case()
-        workspace = _tensor((1024, 64, 576), torch.bfloat16)
+        workspace = _tensor((1024, 32, 576), torch.bfloat16)
         _patch_token_major(monkeypatch, workspace)
         send = _tensor((1, 4 * (8 * 256 + 8)), torch.int32)
         run = Mock(return_value=send)

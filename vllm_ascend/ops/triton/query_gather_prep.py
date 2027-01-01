@@ -232,8 +232,9 @@ def prep_query_padded_token_major(
 ) -> None:
     """Write ``ql_nope``/``q_pe`` into a padded token-major workspace in place.
 
-    ``out`` is the frame's persistent ``[max_tokens, 64, 576]`` buffer. Only
-    heads ``0..num_heads-1`` are written; padded heads keep their zero state.
+    ``out`` is the frame's persistent ``[max_tokens, q_rows, 576]`` buffer
+    (q_rows is 32 for H<=16 and 64 otherwise). Only heads
+    ``0..num_heads-1`` are written; padded heads keep their zero state.
     """
     if ql_nope.shape[:2] != q_pe.shape[:2]:
         raise RuntimeError(
@@ -242,8 +243,8 @@ def prep_query_padded_token_major(
     if ql_nope.dtype != q_pe.dtype or ql_nope.device != q_pe.device:
         raise RuntimeError("prep_query_padded_token_major requires shared dtype/device")
     num_tokens = ql_nope.shape[0]
-    if out.ndim != 3 or out.shape[1] != 64 or out.shape[2] != 576:
-        raise RuntimeError(f"workspace must be [T, 64, 576], got {tuple(out.shape)}")
+    if out.ndim != 3 or out.shape[1] not in (32, 64) or out.shape[2] != 576:
+        raise RuntimeError(f"workspace must be [T, 32|64, 576], got {tuple(out.shape)}")
     if num_tokens > out.shape[0] or num_heads > out.shape[1]:
         raise RuntimeError(
             f"query exceeds workspace: tokens={num_tokens}, heads={num_heads}"
