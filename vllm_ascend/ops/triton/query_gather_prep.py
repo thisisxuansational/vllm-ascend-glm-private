@@ -243,8 +243,11 @@ def prep_query_padded_token_major(
     if ql_nope.dtype != q_pe.dtype or ql_nope.device != q_pe.device:
         raise RuntimeError("prep_query_padded_token_major requires shared dtype/device")
     num_tokens = ql_nope.shape[0]
-    if out.ndim != 3 or out.shape[1] not in (32, 64) or out.shape[2] != 576:
-        raise RuntimeError(f"workspace must be [T, 32|64, 576], got {tuple(out.shape)}")
+    expected_rows = 32 if num_heads <= 16 else 64
+    if out.ndim != 3 or out.shape[1] != expected_rows or out.shape[2] != 576:
+        raise RuntimeError(
+            f"workspace must be [T, {expected_rows}, 576] for {num_heads} heads, got {tuple(out.shape)}"
+        )
     if num_tokens > out.shape[0] or num_heads > out.shape[1]:
         raise RuntimeError(
             f"query exceeds workspace: tokens={num_tokens}, heads={num_heads}"

@@ -209,11 +209,14 @@ def flashinfer_qsfa_tensor_eligible(
         # vLLM prep wrote the fused query directly into the padded token-major
         # workspace; its shape is [max_tokens, q_rows, 576] and the logical
         # shape is carried by the attributes.
-        if packed_query.ndim != 3 or packed_query.shape[1] not in (32, 64) or packed_query.shape[2] != 576:
+        if packed_query.ndim != 3 or packed_query.shape[2] != 576:
             return False
         if not packed_query.is_contiguous():
             return False
         heads = int(prepared_heads)
+        expected_rows = 32 if heads <= 16 else 64
+        if packed_query.shape[1] != expected_rows:
+            return False
         tokens = int(getattr(packed_query, "_flashinfer_qsfa_padded_tokens", 0))
         effective_heads = heads if packed_query_heads is None else packed_query_heads
     else:
