@@ -129,6 +129,13 @@ TQ_TILE_SIZE = 128
 SFA_NOPE_PROLOG_SUPPORTED_DIMS = ((256, 512, 1536), (256, 512, 2048))
 
 
+def _get_token_major_workspace(device, dtype):
+    """Return the frame's padded token-major Q workspace from flashinfer."""
+    from flashinfer.catlass_dsl.models.glm_v5.glm54_qsfa import pipeline
+
+    return pipeline.get_token_major_workspace(device, dtype)
+
+
 def generate_smla_plan(metadata, num_heads, head_dim, topk, cu_seqlens_q, topk_length, *, hif8=False):
     """Derive the operator's core-split plan for one specific set of inputs.
 
@@ -2141,9 +2148,18 @@ class AscendSFAImpl(MLAAttentionImpl):
         if op is None:
             return None
         block_table = getattr(attn_metadata, "block_table", None)
-        from vllm_ascend.ops.triton.query_gather_prep import prep_query_head_major
+        tokens, heads = ql_nope.shape[0], ql_nope.shape[1]
+        if heads < 64 and tokens <= 1024:
+            from vllm_ascend.ops.triton.query_gather_prep import prep_query_padded_token_major
 
-        packed_query = prep_query_head_major(ql_nope, q_pe)
+            packed_query = _get_token_major_workspace(ql_nope.device, ql_nope.dtype)
+            prep_query_padded_token_major(ql_nope, q_pe, packed_query, heads)
+            packed_query._flashinfer_qsfa_padded_heads = heads
+            packed_query._flashinfer_qsfa_padded_tokens = tokens
+        else:
+            from vllm_ascend.ops.triton.query_gather_prep import prep_query_head_major
+
+            packed_query = prep_query_head_major(ql_nope, q_pe)
         if not flashinfer_qsfa_tensor_eligible(
             ql_nope,
             q_pe,
@@ -2169,8 +2185,6 @@ class AscendSFAImpl(MLAAttentionImpl):
             dcp_rank=0,
             interleave=1,
         )
-        tokens = packed_query.shape[1]
-        heads = packed_query.shape[0]
         return unpack_flashinfer_qsfa_single_rank(send, tokens, heads)
 
     def _execute_sparse_flash_attention_process(

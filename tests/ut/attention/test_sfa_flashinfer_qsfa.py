@@ -64,13 +64,32 @@ def _call(impl, args):
     )
 
 
-def _patch_prep(monkeypatch, packed_query):
-    prep = Mock(return_value=packed_query)
+def _prep_module(monkeypatch):
     module_name = "vllm_ascend.ops.triton.query_gather_prep"
     module = ModuleType(module_name)
-    module.prep_query_head_major = prep
+    module.prep_query_head_major = Mock(
+        side_effect=AssertionError("head-major prep must not run for H<64")
+    )
+    module.prep_query_padded_token_major = Mock(
+        side_effect=AssertionError("token-major prep must not run for the head-major path")
+    )
     monkeypatch.setitem(sys.modules, module_name, module)
-    return prep
+    return module
+
+
+def _patch_head_major(monkeypatch, packed_query):
+    module = _prep_module(monkeypatch)
+    prep = Mock(return_value=packed_query)
+    module.prep_query_head_major = prep
+    return prep, module
+
+
+def _patch_token_major(monkeypatch, workspace):
+    module = _prep_module(monkeypatch)
+    prep = Mock(return_value=None)
+    module.prep_query_padded_token_major = prep
+    monkeypatch.setattr(sfa_v1, "_get_token_major_workspace", lambda device, dtype: workspace)
+    return prep, module
 
 
 @pytest.fixture
@@ -91,23 +110,26 @@ def env(monkeypatch):
 def test_try_flashinfer_qsfa_local_maps_arguments(env, monkeypatch):
     with FakeTensorMode():
         impl, args = _make_case()
-        packed = _tensor((8, 4, 576), torch.bfloat16)
-        prep = _patch_prep(monkeypatch, packed)
+        workspace = _tensor((1024, 64, 576), torch.bfloat16)
+        prep, _ = _patch_token_major(monkeypatch, workspace)
         send = _tensor((1, 4 * (8 * 256 + 8)), torch.int32)
         op = Mock(side_effect=AssertionError("hot path calls the pipeline directly"))
         run = Mock(return_value=send)
         monkeypatch.setattr(sfa_v1, "get_flashinfer_qsfa_op", lambda: op)
         monkeypatch.setattr(sfa_v1, "run_flashinfer_qsfa", run)
         result = _call(impl, args)
+        assert workspace._flashinfer_qsfa_padded_heads == 8
+        assert workspace._flashinfer_qsfa_padded_tokens == 4
 
     prep.assert_called_once()
-    prep_args = prep.call_args.args
-    assert prep_args[0] is args["ql_nope"]
-    assert prep_args[1] is args["q_pe"]
+    assert prep.call_args.args[0] is args["ql_nope"]
+    assert prep.call_args.args[1] is args["q_pe"]
+    assert prep.call_args.args[2] is workspace
+    assert prep.call_args.args[3] == 8
     op.assert_not_called()
     run.assert_called_once()
     run_args, run_kwargs = run.call_args
-    assert run_args[0] is packed
+    assert run_args[0] is workspace
     assert run_args[1] is args["kv_cache"][0]
     assert run_args[2] is args["topk_indices"]
     assert run_args[3] is args["attn_metadata"].block_table
@@ -121,6 +143,19 @@ def test_try_flashinfer_qsfa_local_maps_arguments(env, monkeypatch):
     }
     assert result.shape == (4, 8, 512)
     assert result.dtype == torch.bfloat16
+
+
+def test_try_flashinfer_qsfa_local_head_major_path_for_h64(env, monkeypatch):
+    with FakeTensorMode():
+        impl, args = _make_case(heads=64)
+        packed = _tensor((64, 4, 576), torch.bfloat16)
+        prep, _ = _patch_head_major(monkeypatch, packed)
+        send = _tensor((1, 4 * (64 * 256 + 64)), torch.int32)
+        monkeypatch.setattr(sfa_v1, "get_flashinfer_qsfa_op", lambda: object())
+        monkeypatch.setattr(sfa_v1, "run_flashinfer_qsfa", Mock(return_value=send))
+        result = _call(impl, args)
+    prep.assert_called_once()
+    assert result.shape == (4, 64, 512)
 
 
 def test_pcp_is_allowed_for_dcp1_and_rejected_for_dcp_gt1(env, monkeypatch):
@@ -157,10 +192,11 @@ def test_pcp_is_allowed_for_dcp1_and_rejected_for_dcp_gt1(env, monkeypatch):
             allow_pcp=False,
             **common,
         )
-        packed = _tensor((8, 4, 576), torch.bfloat16)
-        _patch_prep(monkeypatch, packed)
-        op = Mock(return_value=_tensor((1, 4 * (8 * 256 + 8)), torch.int32))
-        monkeypatch.setattr(sfa_v1, "get_flashinfer_qsfa_op", lambda: op)
+        workspace = _tensor((1024, 64, 576), torch.bfloat16)
+        _patch_token_major(monkeypatch, workspace)
+        send = _tensor((1, 4 * (8 * 256 + 8)), torch.int32)
+        monkeypatch.setattr(sfa_v1, "get_flashinfer_qsfa_op", lambda: object())
+        monkeypatch.setattr(sfa_v1, "run_flashinfer_qsfa", Mock(return_value=send))
         result = _call(impl, args)
         assert result.shape == (4, 8, 512)
         assert result.dtype == torch.bfloat16
@@ -183,13 +219,14 @@ def test_try_flashinfer_qsfa_local_allows_graph_capture(env, monkeypatch, mode, 
     monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: capturing)
     with FakeTensorMode():
         impl, args = _make_case()
-        packed = _tensor((8, 4, 576), torch.bfloat16)
-        _patch_prep(monkeypatch, packed)
+        workspace = _tensor((1024, 64, 576), torch.bfloat16)
+        _patch_token_major(monkeypatch, workspace)
         send = _tensor((1, 4 * (8 * 256 + 8)), torch.int32)
-        op = Mock(return_value=send)
-        monkeypatch.setattr(sfa_v1, "get_flashinfer_qsfa_op", lambda: op)
+        run = Mock(return_value=send)
+        monkeypatch.setattr(sfa_v1, "get_flashinfer_qsfa_op", lambda: object())
+        monkeypatch.setattr(sfa_v1, "run_flashinfer_qsfa", run)
         result = _call(impl, args)
-    op.assert_called_once()
+    run.assert_called_once()
     assert result.shape == (4, 8, 512)
     assert result.dtype == torch.bfloat16
 
@@ -204,13 +241,10 @@ def test_try_flashinfer_qsfa_local_rejects_before_prep(env, monkeypatch, case):
             impl.vllm_config.model_config.hf_text_config.index_topk = 1024
         else:
             args["topk_indices"] = _tensor((4, 1024), torch.int32)
-        prep = Mock(side_effect=AssertionError("rejected path must not prepare packed query"))
-        module_name = "vllm_ascend.ops.triton.query_gather_prep"
-        module = ModuleType(module_name)
-        module.prep_query_head_major = prep
-        monkeypatch.setitem(sys.modules, module_name, module)
+        module = _prep_module(monkeypatch)
         op = Mock(side_effect=AssertionError("rejected path must not load operator"))
         monkeypatch.setattr(sfa_v1, "get_flashinfer_qsfa_op", lambda: op)
         assert _call(impl, args) is None
-    prep.assert_not_called()
+    module.prep_query_padded_token_major.assert_not_called()
+    module.prep_query_head_major.assert_not_called()
     op.assert_not_called()

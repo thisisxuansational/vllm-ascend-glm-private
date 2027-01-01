@@ -204,10 +204,23 @@ def flashinfer_qsfa_tensor_eligible(
         return False
     if packed_query is None or packed_query.dtype != torch.bfloat16:
         return False
-    if packed_query.ndim != 3 or packed_query.shape[2] != 576 or not packed_query.is_contiguous():
-        return False
-    heads, tokens, _ = packed_query.shape
-    effective_heads = heads if packed_query_heads is None else packed_query_heads
+    prepared_heads = getattr(packed_query, "_flashinfer_qsfa_padded_heads", None)
+    if prepared_heads is not None:
+        # vLLM prep wrote the fused query directly into the padded token-major
+        # workspace; its shape is [max_tokens, 64, 576] and the logical shape is
+        # carried by the attributes.
+        if packed_query.ndim != 3 or tuple(packed_query.shape[1:]) != (64, 576):
+            return False
+        if not packed_query.is_contiguous():
+            return False
+        heads = int(prepared_heads)
+        tokens = int(getattr(packed_query, "_flashinfer_qsfa_padded_tokens", 0))
+        effective_heads = heads if packed_query_heads is None else packed_query_heads
+    else:
+        if packed_query.ndim != 3 or packed_query.shape[2] != 576 or not packed_query.is_contiguous():
+            return False
+        heads, tokens, _ = packed_query.shape
+        effective_heads = heads if packed_query_heads is None else packed_query_heads
     if effective_heads not in FLASHINFER_QSFA_SUPPORTED_HEADS or not (1 <= tokens <= 1024):
         return False
     if effective_heads % dcp_size:

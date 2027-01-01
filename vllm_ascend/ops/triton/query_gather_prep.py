@@ -155,3 +155,127 @@ def prep_query_head_major(
     )
 
     return out
+
+
+@triton.jit(
+    do_not_specialize=[
+        "num_tokens",
+        "qn_stride_t",
+        "qn_stride_h",
+        "qp_stride_t",
+        "qp_stride_h",
+    ]
+)
+def _q_gather_prep_padded_kernel(
+    qn_ptr,  # [T, H, nope_dim] ql_nope (any non-negative strides)
+    qp_ptr,  # [T, H, rope_dim] q_pe (any non-negative strides)
+    out_ptr,  # [T, 64, nope_dim + rope_dim] padded token-major workspace
+    num_tokens,
+    num_heads: tl.constexpr,
+    nope_dim: tl.constexpr,
+    rope_dim: tl.constexpr,
+    total_dim: tl.constexpr,
+    out_token_stride: tl.constexpr,
+    out_head_stride: tl.constexpr,
+    qn_stride_t,
+    qn_stride_h,
+    qn_stride_d: tl.constexpr,
+    qp_stride_t,
+    qp_stride_h,
+    qp_stride_d: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+    BLOCK_ROWS: tl.constexpr,
+):
+    """Assemble the query into the padded token-major workspace.
+
+    Output row ``(t, h)`` starts at ``t * 64 * 576 + h * 576``; rows
+    ``h >= num_heads`` stay zero from the workspace allocation. Writing the
+    padded layout directly lets the fused attention kernel read one contiguous
+    64x576 block per token with unit row stride.
+    """
+    pid = tl.program_id(0)
+    num_programs = tl.num_programs(0)
+    token_tiles = tl.cdiv(num_tokens, BLOCK_ROWS)
+    total_tasks = token_tiles * num_heads
+
+    for task in range(pid, total_tasks, num_programs):
+        head_idx = (task // token_tiles).to(tl.int64)
+        token_idx = (task % token_tiles) * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)[:, None]
+        row_mask = token_idx < num_tokens
+        token_idx = token_idx.to(tl.int64)
+        dst_base = token_idx * out_token_stride + head_idx * out_head_stride
+        src_base_n = token_idx * qn_stride_t + head_idx * qn_stride_h
+        src_base_p = token_idx * qp_stride_t + head_idx * qp_stride_h
+
+        if nope_dim > 0:
+            offs_n = tl.arange(0, BLOCK_N)[None, :]
+            n_mask = row_mask & (offs_n < nope_dim)
+            qn = tl.load(qn_ptr + src_base_n + offs_n * qn_stride_d, mask=n_mask, other=0)
+            qn_f = qn.to(tl.float32)
+            qn_f = tl.where(tl.abs(qn_f) <= 1e30, qn_f, 0.0)
+            tl.store(out_ptr + dst_base + offs_n, qn_f.to(qn.dtype), mask=n_mask)
+        if rope_dim > 0:
+            offs_p = tl.arange(0, BLOCK_R)[None, :]
+            p_mask = row_mask & (offs_p < rope_dim)
+            qp = tl.load(qp_ptr + src_base_p + offs_p * qp_stride_d, mask=p_mask, other=0)
+            qp_f = qp.to(tl.float32)
+            qp_f = tl.where(tl.abs(qp_f) <= 1e30, qp_f, 0.0)
+            tl.store(out_ptr + dst_base + nope_dim + offs_p, qp_f.to(qp.dtype), mask=p_mask)
+
+
+def prep_query_padded_token_major(
+    ql_nope: torch.Tensor,
+    q_pe: torch.Tensor,
+    out: torch.Tensor,
+    num_heads: int,
+) -> None:
+    """Write ``ql_nope``/``q_pe`` into a padded token-major workspace in place.
+
+    ``out`` is the frame's persistent ``[max_tokens, 64, 576]`` buffer. Only
+    heads ``0..num_heads-1`` are written; padded heads keep their zero state.
+    """
+    if ql_nope.shape[:2] != q_pe.shape[:2]:
+        raise RuntimeError(
+            f"prep_query_padded_token_major requires matching (T, H), got {tuple(ql_nope.shape)} and {tuple(q_pe.shape)}"
+        )
+    if ql_nope.dtype != q_pe.dtype or ql_nope.device != q_pe.device:
+        raise RuntimeError("prep_query_padded_token_major requires shared dtype/device")
+    num_tokens = ql_nope.shape[0]
+    if out.ndim != 3 or out.shape[1] != 64 or out.shape[2] != 576:
+        raise RuntimeError(f"workspace must be [T, 64, 576], got {tuple(out.shape)}")
+    if num_tokens > out.shape[0] or num_heads > out.shape[1]:
+        raise RuntimeError(
+            f"query exceeds workspace: tokens={num_tokens}, heads={num_heads}"
+        )
+    if num_tokens == 0 or num_heads == 0:
+        return
+    nope_dim = ql_nope.shape[-1]
+    rope_dim = q_pe.shape[-1]
+    total_dim = nope_dim + rope_dim
+    init_device_properties_triton()
+    num_vectorcore = get_vectorcore_num()
+    block_rows = 8 if num_tokens * num_heads >= 8 * num_vectorcore else 1
+    grid = (min(triton.cdiv(num_tokens, block_rows) * num_heads, num_vectorcore),)
+    _q_gather_prep_padded_kernel[grid](
+        ql_nope,
+        q_pe,
+        out,
+        num_tokens,
+        num_heads,
+        nope_dim,
+        rope_dim,
+        total_dim,
+        out.stride(0),
+        out.stride(1),
+        ql_nope.stride(0),
+        ql_nope.stride(1),
+        ql_nope.stride(2),
+        q_pe.stride(0),
+        q_pe.stride(1),
+        q_pe.stride(2),
+        BLOCK_N=next_power_of_2(max(nope_dim, 1)),
+        BLOCK_R=next_power_of_2(max(rope_dim, 1)),
+        BLOCK_ROWS=block_rows,
+        multibuffer=False,
+    )
