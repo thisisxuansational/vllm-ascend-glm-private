@@ -37,16 +37,13 @@ from vllm_ascend.attention.glm54_sparse_decode import (
     QSFA_MAX_BATCH,
     QSFA_QUERY_TOKENS,
     flashinfer_qsfa_environment_eligible,
-    flashinfer_qsfa_split_tensor_eligible,
     flashinfer_qsfa_tensor_eligible,
     get_catlass_qsfa_query_offsets,
     get_flashinfer_qsfa_op,
-    get_flashinfer_qsfa_split_op,
     is_uniform_decode,
     qsfa_enabled,
     qsfa_fits_page_table,
     run_flashinfer_qsfa,
-    run_flashinfer_qsfa_split,
     supports_glm54_sparse_decode,
     try_qsfa,
     unpack_flashinfer_qsfa_single_rank,
@@ -2144,34 +2141,6 @@ class AscendSFAImpl(MLAAttentionImpl):
         if op is None:
             return None
         block_table = getattr(attn_metadata, "block_table", None)
-        # Split-q takes the B+1 cumulative offsets; the public packed op
-        # keeps its existing B-length query-lengths contract.
-        split_query_lengths = getattr(attn_metadata, "query_start_loc", None)
-        if split_query_lengths is None:
-            split_query_lengths = actual_seq_lengths_query
-        split_op = get_flashinfer_qsfa_split_op()
-        if split_op is not None and flashinfer_qsfa_split_tensor_eligible(
-            ql_nope,
-            q_pe,
-            kv_cache,
-            topk_indices,
-            block_table,
-            actual_seq_lengths_key,
-            split_query_lengths,
-        ):
-            send = run_flashinfer_qsfa_split(
-                split_op,
-                ql_nope,
-                q_pe,
-                kv_cache[0],
-                topk_indices,
-                block_table,
-                split_query_lengths,
-                actual_seq_lengths_key,
-                scale=self.scale,
-            )
-            tokens, heads = ql_nope.shape[0], ql_nope.shape[1]
-            return unpack_flashinfer_qsfa_single_rank(send, tokens, heads)
         from vllm_ascend.ops.triton.query_gather_prep import prep_query_head_major
 
         packed_query = prep_query_head_major(ql_nope, q_pe)
@@ -2189,7 +2158,6 @@ class AscendSFAImpl(MLAAttentionImpl):
         ):
             return None
         send = run_flashinfer_qsfa(
-            op,
             packed_query,
             kv_cache[0],
             topk_indices,

@@ -1092,6 +1092,10 @@ class NPUWorker(GPUWorker):
 
         kernel_warmup(self)
 
+        from vllm_ascend.model_executor.warmup.flashinfer_qsfa import warmup_flashinfer_qsfa
+
+        warmup_flashinfer_qsfa(self)
+
         npugraph_memory_bytes = 0
         if not self.model_config.enforce_eager:
             npugraph_memory_bytes = self.model_runner.capture_model()

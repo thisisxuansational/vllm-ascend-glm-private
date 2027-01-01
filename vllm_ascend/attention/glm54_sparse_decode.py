@@ -36,9 +36,7 @@ QLI_KV_LENGTHS = (16384, 921600)
 FLASHINFER_QSFA_SUPPORTED_HEADS = (8, 16, 32, 64, 128, 256, 512)
 
 _FLASHINFER_QSFA_OP = None
-_FLASHINFER_QSFA_SPLIT_OP = None
 _FLASHINFER_QSFA_UNAVAILABLE = False
-_FLASHINFER_QSFA_SPLIT_UNAVAILABLE = False
 _FLASHINFER_QSFA_WARNED = False
 
 
@@ -61,26 +59,6 @@ def get_flashinfer_qsfa_op():
         return None
     _FLASHINFER_QSFA_OP = glm54_qsfa
     return glm54_qsfa
-
-
-def get_flashinfer_qsfa_split_op():
-    global _FLASHINFER_QSFA_SPLIT_OP, _FLASHINFER_QSFA_SPLIT_UNAVAILABLE
-    if _FLASHINFER_QSFA_SPLIT_UNAVAILABLE:
-        return None
-    if _FLASHINFER_QSFA_SPLIT_OP is not None:
-        return _FLASHINFER_QSFA_SPLIT_OP
-    try:
-        from flashinfer.catlass_dsl.models.glm_v5.glm54_qsfa import pipeline
-
-        op = getattr(pipeline, "run_packed_split_q", None)
-        if op is None:
-            _FLASHINFER_QSFA_SPLIT_UNAVAILABLE = True
-            return None
-    except Exception:
-        _FLASHINFER_QSFA_SPLIT_UNAVAILABLE = True
-        return None
-    _FLASHINFER_QSFA_SPLIT_OP = op
-    return op
 
 
 def glm54_configured_index_topk(vllm_config) -> int:
@@ -249,43 +227,7 @@ def flashinfer_qsfa_tensor_eligible(
     )
 
 
-def flashinfer_qsfa_split_tensor_eligible(
-    ql_nope,
-    q_pe,
-    kv_cache,
-    topk_indices,
-    block_table,
-    kv_lengths,
-    query_lengths,
-) -> bool:
-    if ql_nope.dtype != torch.bfloat16 or q_pe is None or q_pe.dtype != torch.bfloat16:
-        return False
-    if ql_nope.device.type != "npu":
-        return False
-    if ql_nope.ndim != 3 or q_pe.ndim != 3 or ql_nope.shape[:2] != q_pe.shape[:2]:
-        return False
-    if ql_nope.shape[-1] != 512 or q_pe.shape[-1] != 64:
-        return False
-    if q_pe.device != ql_nope.device:
-        return False
-    tokens, heads, _ = ql_nope.shape
-    if heads != 64 or not (1 <= tokens <= 1024):
-        return False
-    if not ql_nope.is_contiguous() or not q_pe.is_contiguous():
-        return False
-    return _flashinfer_qsfa_shared_tensor_eligible(
-        ql_nope.device,
-        tokens,
-        kv_cache,
-        topk_indices,
-        block_table,
-        kv_lengths,
-        query_lengths,
-    )
-
-
 def run_flashinfer_qsfa(
-    op,
     packed_query,
     kv,
     topk_indices,
@@ -298,46 +240,27 @@ def run_flashinfer_qsfa(
     dcp_rank,
     interleave,
 ):
-    return op(
+    """Call the CATLASS DSL pipeline directly.
+
+    The public ``glm54_qsfa`` wrapper adds per-call signature binding,
+    validation and output allocation; this runs once per layer per decode
+    step, so the hot path uses the same entry the wrapper dispatches to.
+    """
+    from flashinfer.catlass_dsl.models.glm_v5.glm54_qsfa import pipeline
+
+    return pipeline.run_fused(
         packed_query,
         kv,
         topk_indices,
         block_table,
         query_lengths,
         kv_lengths,
-        scale_value=scale,
-        dcp_size=dcp_size,
-        dcp_rank=dcp_rank,
-        interleave=interleave,
+        int(dcp_size),
+        scale_value=float(scale),
         cumulative_q=True,
         cumulative_kv=False,
-        backend="catlass_dsl",
-    )
-
-
-def run_flashinfer_qsfa_split(
-    op,
-    q_nope,
-    q_rope,
-    kv,
-    topk_indices,
-    block_table,
-    query_lengths,
-    kv_lengths,
-    *,
-    scale,
-):
-    return op(
-        q_nope,
-        q_rope,
-        kv,
-        topk_indices,
-        block_table,
-        query_lengths,
-        kv_lengths,
-        scale_value=scale,
-        cumulative_q=True,
-        cumulative_kv=False,
+        dcp_rank=int(dcp_rank),
+        interleave=int(interleave),
     )
 
 
