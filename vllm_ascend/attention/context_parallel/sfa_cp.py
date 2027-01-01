@@ -1096,7 +1096,6 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         tokens = packed_query.shape[1]
         local_heads = packed_query.shape[0] // self.dcp_size
         send = run_flashinfer_qsfa(
-            op,
             packed_query,
             kv_cache[0],
             topk_indices,
